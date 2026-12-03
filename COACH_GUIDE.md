@@ -7,6 +7,8 @@ Data flows both ways through GitHub:
 |---|---|---|
 | Workouts **up** | private repo `jbozarth206/lift-log-data`, file `data/liftlog.json` | **the app only** (after every saved, edited or deleted workout, plus "Sync now") |
 | Plan **down** | public repo `jbozarth206/lift-log`, file `plan.json` (served on GitHub Pages) | **the coach** |
+| Food photos **up** | private `jbozarth206/lift-log-data`, `food-inbox/YYYY-MM-DD/` | **the app only** |
+| Food estimates **down** | private `jbozarth206/lift-log-data`, `data/food-import.json` | **the coach only** (section 2e) |
 
 ## 1. Read the latest workout data
 
@@ -22,7 +24,7 @@ gh api 'repos/jbozarth206/lift-log-data/commits?path=data/liftlog.json&per_page=
 ### Data format (same as the app's backup export)
 ```jsonc
 {
-  "app": "liftlog", "appVersion": "8.4",
+  "app": "liftlog", "appVersion": "8.5",
   "exportedAt": "2026-11-11T18:40:00.000Z",      // when the phone pushed it
   "version": 13,                                  // data schema version (13 = app 8.2, adds settings.autoOpenWorkout; coach.schedule is the phone's copy of plan.json schedule)
   "phase": {"id": "bulk", "start": "2026-11-11"}, // current 4-week block (bulk|cut|recomp), null if not chosen yet
@@ -97,6 +99,7 @@ gh api 'repos/jbozarth206/lift-log-data/commits?path=data/liftlog.json&per_page=
   - `meal`: `breakfast`, `lunch`, `dinner` or `snack`. `qty` is free text. `kcal` is kcal; `p`/`c`/`f` are **grams**. If he left kcal blank, the app filled in `4p + 4c + 9f`.
   - Daily totals = sum of `entries` for a `date`. Days with no entries mean **not logged**, not zero intake.
   - The coach targets he sees are in `coach.nutrition.<phase>` once a plan with `nutrition` has been applied.
+  - **App 8.5 photo log.** An entry Coach estimated from a food photo has `coach`: `{"photoId": "…", "confidence": 0.72, "note": "…"}`. `note` is only on the first item from that photo. He can edit or delete these like any other row. `food.coachApplied` is the list of `photo_id`s already turned into rows (or that he removed). Do not write this list. `food.snaps` is the phone's pending-card index (no image bytes). `food.coachImport` is the last `data/food-import.json` `updated` the phone applied. `food.inboxTrash` is paths the phone still needs to delete. Ignore all four when you read the log. The photos are not in this file.
 - **Lab results from MyChart** (top-level `labs`, v7+; treat a missing key as empty). Imported read-only from his Epic MyChart (Orlando Health) through a SMART on FHIR patient connection (FHIR R4 `Observation`, category `laboratory`). These are separate from his **manual** notes in `peds.labs`, which are unchanged.
   ```jsonc
   "labs": {
@@ -130,6 +133,7 @@ gh api 'repos/jbozarth206/lift-log-data/commits?path=data/liftlog.json&per_page=
 - **App 8.2 (data version 13)**: adds `settings.autoOpenWorkout` (default `true` when the key is missing) and reads `coach.schedule` from `plan.json`. Upgrading from v8.1 (data version 12) keeps workouts, exercises, Bulk/Cut/Recomp plans, body, food, peds, labs, habits, and photos. The phone saves `liftlog.v1.backup-v12` before that upgrade.
 - **App 8.3 (still data version 13)**: form demos on every workout card. Nothing in his log changes and no backup is written for this update. Pictures come from the app's catalog by exercise name. An optional `demo` on a plan exercise (slug, relative image, or https URL) overrides that match when you next publish a higher `version`. Schema: PLAN_SCHEMA.md › "Additions in app 8.3". Leave `demo` off for lifts he already has.
 - **App 8.4 (still data version 13)**: common-foods picker on Add food. The catalog is in the app (`foods-data.js`), not in his log. `food.custom` (missing means none) is foods he saved himself: `{id, name, srv, kcal, p, c, f}` and optional `g` (grams in one serving). An entry logged from the picker may also have `foodId` and `lib` (the one-serving base and the multiplier). Ignore those for totals; `name`, `qty`, `kcal`, `p`, `c`, and `f` are still the logged line. No backup is written for this update.
+- **App 8.5 (still data version 13)**: food photos. He snaps a meal in the food log; the phone uploads JPEGs and a sidecar under `food-inbox/` in lift-log-data. You write estimates to `data/food-import.json` only (section 2e). `normFood` adds `food.snaps`, `food.coachApplied`, `food.coachImport` and `food.inboxTrash` when they are missing. No backup is written for this update. Nothing already saved is rewritten.
 - **Profile**: `profile.height` is in **inches** (e.g. 70 = 5′10″), or `null` if not set. BMI = `703 × weight / height²`.
 - **Meal-plan logging (app 8.0+)**: food entries logged from your meal plan carry `plan`:
   ```jsonc
@@ -211,17 +215,46 @@ Schemas are in PLAN_SCHEMA.md › "Additions in app 8.0".
 - On launch, if `settings.autoOpenWorkout` is still true (the default) and today's entry is a workout he has **not** already logged (`sessions` for today with that `group` and `focus`), the app opens that workout with Workout home underneath. Back or **Change workout** leaves it, and it will not open again until the next launch. If he already logged it, or today is `rest: true`, he stays on Workout home and sees the card (marked **Done today** when logged).
 - Include the whole `schedule` you want him to keep. Like `meals` and `daily`, publishing the key **replaces** the phone's copy; leaving it out keeps the old one. The "Coach updated your plan" banner summarizes the new schedule. Same privacy rule: labels and notes are public.
 
+## 2e. Food photos (app 8.5+)
+
+He can photograph a meal. The phone compresses each shot (long edge 1280 px, JPEG, EXIF and GPS removed) and uploads it to the **private** repo only. You read those photos, estimate the foods, and write `data/food-import.json`. The phone imports that file on launch, on resume, and when he taps **Check for Coach updates**. Full field list, an example, and the cleanup rule are in [FOOD_PHOTO_CONTRACT.md](FOOD_PHOTO_CONTRACT.md). Fake sample only: [food-import.example.json](food-import.example.json). Do not copy real meals or photos into the public repo.
+
+**Read.** List `food-inbox/**/*.json` in `jbozarth206/lift-log-data` (not `photos/`, which is progress photos). Each sidecar is:
+
+```json
+{
+  "id": "m5k2abcde",
+  "date": "2026-12-03",
+  "time": "12:41",
+  "meal": "lunch",
+  "note": "2 slices, ate half the fries",
+  "photos": ["m5k2abcde.jpg", "m5k2abcde-2.jpg"]
+}
+```
+
+`date` and `time` are his local time. `meal` is `breakfast`, `lunch`, `dinner`, or `snack`. `note` is optional free text; trust it over a guess (if he says he ate half, log half). The JPEGs sit next to the sidecar: `food-inbox/<date>/<filename>`. Read every filename in `photos`. Skip a sidecar whose `id` already has an entry with `items` in `data/food-import.json`.
+
+**Estimate.** One entry per sidecar. Each visible food is an item: `name`, `serving`, `p`, `c`, `f` (grams), `kcal`, and `confidence` from 0 to 1. Use the note. If you cannot tell what it is, set `needs_info` to true, put the question in `question`, and leave `items` empty. Do not guess a number you would not eat yourself. Low confidence is fine when the food is still recognizable.
+
+**Write.** Load `data/food-import.json` (create it if missing). Append new entries. Keep every earlier entry. Do not rewrite a row in place. If you first wrote `needs_info` and you can now name the foods, append a second entry with the same `photo_id`, `needs_info` false or omitted, and the `items`. The phone logs the first entry that has items and then ignores that `photo_id` forever, even if he deletes the rows. Set `updated` to the current UTC time (`YYYY-MM-DDTHH:MM:SS.sssZ`). Commit with a clear message, for example `Coach food import: m5k2abcde`. Push normally. Never force-push.
+
+You may write **only** `data/food-import.json` in lift-log-data, plus delete inbox files as below. Do not write `data/liftlog.json`, `data/labs-import.json`, `photos/`, or anything in the public `lift-log` repo. No food names, notes, or photos go in `plan.json`.
+
+**Cleanup.** After `photo_id` is in `food-import.json` with `items` (not a `needs_info` row waiting on an answer), you may delete `food-inbox/<date>/<id>.json` and the JPEGs named on that entry. The phone also deletes those paths after it imports the photo, and treats a 404 as already gone. Leave `needs_info` photos in the inbox until you append the real items. Never delete a photo whose `photo_id` is not yet in `food-import.json`.
+
+On each weekday review, process new sidecars before you change the meal plan. If the inbox is empty, say so and do not touch `food-import.json`.
+
 ## 3. Review cadence: every weekday (Mon–Fri)
 
 Coach reviews his data **every weekday, Monday to Friday**. Weekend data is covered by Monday's review. Each review:
-1. Pull `data/liftlog.json`. Check `exportedAt` and the last commit date. If nothing new has synced since the last review, say so and change nothing.
+1. Pull `data/liftlog.json`. Check `exportedAt` and the last commit date. If `food-inbox/` has sidecars, estimate them and update `data/food-import.json` as in section 2e (the one write allowed in lift-log-data). If nothing new has synced and the inbox is empty, say so and change nothing.
 2. Look at the sessions since the last review: top sets, estimated 1RM, rep targets hit or missed, and arm finishers. Look at the body-weight 7-day average trend against the phase goal, daily food totals against targets (logged days only), the protocol log (doses logged vs planned, any health notes), and any **new lab results** in `labs.results` since the last review (compare each marker with its previous value and the lab's range, and list flagged ones). Report protocol and lab data neutrally.
    Also look at `food.adherence`, `habits` (cardio, steps, water, sleep, supplements) and, weekly, new `photos` check-ins.
 3. **Every review:** refresh `prescriptions` for every exercise in his upcoming sessions (section 2b). Adjust `meals` and `daily` when the data calls for it (section 2c). Set `schedule` for the week he is in, including rest days and any `dates` overrides (section 2d), so the phone opens the right workout. Bump `version`, validate, and push. This is how he sees what to lift and eat next. If nothing synced since the last review, change nothing.
 4. If adjustments are warranted, also edit the rest of `plan.json` (exercises, sets/reps/rest, `notes`, `nutrition`) and write a short `message` summarizing the why. Small, specific changes beat full rewrites. Leave out combos you aren't changing.
 
 ## 4. Rules
-1. **Never write to `lift-log-data`.** That includes `body`, `profile`, `peds`, `food`, `labs`, `habits`, `photos` and the `photos/` folder: read them, never edit them. Don't edit, delete, force-push or rewrite history there. It's his only cloud copy, and the app overwrites it.
+1. **Do not write `data/liftlog.json`, and do not edit his log.** That includes `body`, `profile`, `peds`, `food`, `labs`, `habits`, `photos` and the `photos/` folder: read them, never edit them. The app overwrites `data/liftlog.json`. Never force-push or rewrite history. The only writes in `lift-log-data` are the food-photo flow in section 2e: `data/food-import.json`, and deleting `food-inbox/` files whose `photo_id` is already saved there with items. Nothing else.
 2. In `lift-log`, change **only `plan.json`** (and these docs if asked). Don't touch app code (`app.js`, `sw.js`, `index.html`, …) unless the user asks.
 3. **Always run `tools/validate_plan.py`** and push only if it prints `OK`. Every published change needs a version bump.
 4. Never put tokens, passwords or personal data in `plan.json`. It's public: **no PED, lab, diagnosis, provider or photo data** in plan.json, its `message`, notes, or anywhere in the public `lift-log` repo. The validator's PRIVACY errors are hard stops.

@@ -1,0 +1,24 @@
+{
+  "updated": "2026-12-03T15:04:00.000Z",
+  "entries": [
+    {
+      "photo_id": "example-photo-1",
+      "date": "2026-12-03",
+      "meal": "lunch",
+      "coach_note": "Sample only. Looked like two slices, and about half of a small fry carton.",
+      "photos": ["example-photo-1.jpg", "example-photo-1-2.jpg"],
+      "items": [
+        {"name": "Cheese pizza", "serving": "2 slices", "p": 20, "c": 56, "f": 18, "kcal": 460, "confidence": 0.72},
+        {"name": "French fries", "serving": "about half a small carton", "p": 2, "c": 22, "f": 8, "kcal": 170, "confidence": 0.55}
+      ]
+    },
+    {
+      "photo_id": "example-photo-2",
+      "date": "2026-12-03",
+      "meal": "dinner",
+      "needs_info": true,
+      "question": "Was this the grilled chicken or the fried sandwich?",
+      "items": []
+    }
+  ]
+}
