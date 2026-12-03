@@ -9,7 +9,7 @@ const GROUPS = [
   {id:'arms', name:'Arms', color:'#ffc145', icon:'<path d="M5 18c1-5 3-8 6-10l2-3 3 1-1 4c2 1 3 3 3 5 0 2-2 4-5 4H8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>'}
 ];
 const ARM_HOSTS = ['back', 'chest']; // groups that get arm finishers (biceps on back, triceps on chest)
-const APP_VERSION = '8.4';
+const APP_VERSION = '8.5';
 const SEED_PLAN_VERSION = 1; // plan.json v1 == built-in defaults
 const PHASE_DAYS = 28;
 const PHASES = {
@@ -177,7 +177,7 @@ function normLabs(l){
   for (const k of ['source', 'connectedAt', 'lastSync']) if (!(k in l)) l[k] = null;
   return l;
 }
-const emptyFood = () => ({entries: [], favorites: [], custom: [], targets: {kcal: null, p: null, c: null, f: null}, targetsSource: 'coach'});
+const emptyFood = () => ({entries: [], favorites: [], custom: [], targets: {kcal: null, p: null, c: null, f: null}, targetsSource: 'coach', snaps: [], coachApplied: [], coachImport: null, inboxTrash: []});
 function normPeds(p){
   p = p && typeof p === 'object' ? p : {};
   for (const k of ['compounds', 'doses', 'labs']) if (!Array.isArray(p[k])) p[k] = [];
@@ -185,10 +185,14 @@ function normPeds(p){
 }
 function normFood(f){
   f = f && typeof f === 'object' ? f : {};
-  for (const k of ['entries', 'favorites', 'custom']) if (!Array.isArray(f[k])) f[k] = [];
+  for (const k of ['entries', 'favorites', 'custom', 'snaps', 'coachApplied', 'inboxTrash']) if (!Array.isArray(f[k])) f[k] = [];
   f.targets = Object.assign({kcal: null, p: null, c: null, f: null}, f.targets || {});
   if (!['coach', 'manual'].includes(f.targetsSource)) f.targetsSource = 'coach';
   if (!f.adherence || typeof f.adherence !== 'object' || Array.isArray(f.adherence)) f.adherence = {};
+  if (!f.coachImport || typeof f.coachImport !== 'object' || Array.isArray(f.coachImport)) f.coachImport = null;
+  // a logged Coach photo stays applied even if coachApplied was missing from an older backup
+  const have = new Set(f.coachApplied.map(String));
+  for (const e of f.entries) if (e && e.coach && e.coach.photoId && !have.has(String(e.coach.photoId))) { f.coachApplied.push(String(e.coach.photoId)); have.add(String(e.coach.photoId)); }
   return f;
 }
 /** drop arm-finisher items (Arms-pool ids) from a built back/chest plan */
@@ -281,6 +285,9 @@ function migrate(d){
   // field) at render time, so the stored log is not migrated and nothing already saved is rewritten.
   // App 8.4 adds the common-foods picker (foods-data.js). Saved foods live in food.custom, which
   // normFood creates when missing. Entries may gain optional foodId and lib. Version stays 13.
+  // App 8.5 adds food-photo snaps (food.snaps) and the Coach food-import ledger (food.coachApplied,
+  // food.coachImport, food.inboxTrash). normFood creates them when missing. A logged photo may set
+  // entry.coach = {photoId, confidence, note}. Photos themselves stay in the private repo. Version stays 13.
   if (!d.habits || typeof d.habits !== 'object' || Array.isArray(d.habits)) d.habits = {};
   if (!Array.isArray(d.photos)) d.photos = [];
   for (const ph of Object.keys(PHASES)) { d.plans[ph] = d.plans[ph] || {}; for (const g of GROUPS) if (!d.plans[ph][g.id]) d.plans[ph][g.id] = buildPlan(ph, g.id, d.exercises); }
@@ -808,8 +815,15 @@ function removeEntry(session, exId){
 }
 
 /* ---------- Exercise add/edit sheet ---------- */
-function openSheet(html){ $('#sheet').innerHTML = '<div class="grab"></div>' + html; $('#sheetWrap').classList.remove('hidden'); }
-function closeSheet(){ $('#sheetWrap').classList.add('hidden'); $('#sheet').innerHTML = ''; }
+let snapCleanup = null;
+function openSheet(html){
+  if (snapCleanup) { const fn = snapCleanup; snapCleanup = null; try { fn(); } catch (e) {} }
+  $('#sheet').innerHTML = '<div class="grab"></div>' + html; $('#sheetWrap').classList.remove('hidden');
+}
+function closeSheet(){
+  if (snapCleanup) { const fn = snapCleanup; snapCleanup = null; try { fn(); } catch (e) {} }
+  $('#sheetWrap').classList.add('hidden'); $('#sheet').innerHTML = '';
+}
 $('#sheetBackdrop').addEventListener('click', closeSheet);
 
 /* ---------- Exercise form demo ---------- */
@@ -1465,6 +1479,7 @@ const weekStart = (s = todayStr()) => { const d = parseDate(s), wd = (d.getDay()
 /* ----- Food ----- */
 const MEALS = [['breakfast', 'Breakfast', '🍳'], ['lunch', 'Lunch', '🥗'], ['dinner', 'Dinner', '🍽️'], ['snack', 'Snacks', '🍎']];
 let foodDate = todayStr();
+let foodImportBusy = false, foodImportCheckedAt = 0;
 const MACROS = [['p', 'Protein', '#4f8cff'], ['c', 'Carbs', '#ffc145'], ['f', 'Fat', '#ff6b35']];
 const kcalOf = e => e.kcal != null ? e.kcal : Math.round(4 * (e.p || 0) + 4 * (e.c || 0) + 9 * (e.f || 0));
 function foodTargets(){
@@ -1486,6 +1501,20 @@ function recentFoods(){
   }
   return out;
 }
+const coachFoodBadge = e => e.coach && e.coach.photoId ? '<span class="plan-tag coach">Coach 📷</span> ' : '';
+function foodSnapCard(s){
+  const thumb = FoodThumbs.get(s.id);
+  const ask = s.status === 'needs_info';
+  const meal = MEALS.some(m => m[0] === s.meal) ? s.meal : 'snack';
+  const sub = [mealLabel(meal), s.time, s.photos && s.photos.length > 1 ? s.photos.length + ' photos' : ''].filter(Boolean).join(' · ');
+  const line = ask ? '' : (s.status === 'queued' ? 'On this phone · sends when online' : 'Photo received');
+  return `<div class="card snap-card${ask ? ' ask' : ''}">
+    <div class="snap-row"><div class="snap-thumb">${thumb ? `<img src="${thumb}" alt="">` : '<span aria-hidden="true">📷</span>'}${s.photos && s.photos.length > 1 ? `<b>${s.photos.length}</b>` : ''}</div>
+      <div class="grow"><b>${ask ? 'Coach needs a detail' : 'Waiting for Coach'}</b><div class="sub">${esc(sub)}</div>
+        ${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}${line ? `<div class="sub">${esc(line)}</div>` : ''}</div></div>
+    ${ask ? `<div class="snap-q">${esc(s.question || 'Coach needs a clearer photo or a note.')}</div>` : ''}
+    <button type="button" class="btn small danger" data-snapdel="${esc(s.id)}">Remove</button></div>`;
+}
 function renderFood(el){
   const t = dayTotals(foodDate), T = foodTargets();
   setHeader('Food', fmtDay(foodDate, true));
@@ -1501,19 +1530,25 @@ function renderFood(el){
       ${T.source !== 'none' ? `<div class="ft-src">${T.source === 'coach' ? '🧠 Coach targets · ' + PHASES[curPhase()].short : 'Your targets'} · <button class="linkish" id="editTargets">Edit</button></div>` : ''}
     </div>
     ${mealPlanHtml()}
+    ${(db.food.snaps || []).filter(s => s && s.date === foodDate).map(foodSnapCard).join('')}
     ${MEALS.map(([m, label, ico]) => {
       const list = entries.filter(e => e.meal === m), mk = list.reduce((a, e) => a + kcalOf(e), 0);
       return `<div class="meal-head"><span>${ico} ${label}</span><span class="mk">${list.length ? fmtNum(mk) + ' kcal' : ''}</span><button class="mini-btn" data-addmeal="${m}">＋ Add</button></div>
         ${list.length ? `<div class="list">${list.map(e => `<button class="row food-row" data-id="${esc(e.id)}"><div class="main"><div class="name">${esc(e.name)}</div>
-          <div class="meta">${e.plan ? `<span class="plan-tag ${e.plan.status === 'edited' ? 'ed' : ''}">${e.plan.status === 'edited' ? '✎ edited' : '✓ as planned'}</span> ` : ''}${e.qty ? esc(e.qty) + ' · ' : ''}P ${fmtNum(e.p || 0)} · C ${fmtNum(e.c || 0)} · F ${fmtNum(e.f || 0)}</div></div><div class="kc">${fmtNum(kcalOf(e))}<small> kcal</small></div></button>`).join('')}</div>` : ''}`;
+          <div class="meta">${e.plan ? `<span class="plan-tag ${e.plan.status === 'edited' ? 'ed' : ''}">${e.plan.status === 'edited' ? '✎ edited' : '✓ as planned'}</span> ` : ''}${coachFoodBadge(e)}${e.qty ? esc(e.qty) + ' · ' : ''}P ${fmtNum(e.p || 0)} · C ${fmtNum(e.c || 0)} · F ${fmtNum(e.f || 0)}</div>
+          ${e.coach && e.coach.note ? `<div class="meta snap-note">${esc(e.coach.note)}</div>` : ''}</div><div class="kc">${fmtNum(kcalOf(e))}<small> kcal</small></div></button>`).join('')}</div>` : ''}`;
     }).join('')}
-    <div class="btn-row" style="margin-top:16px"><button class="btn primary" id="addFood">＋ Add food</button></div>`;
+    <div class="food-actions"><button class="btn primary" id="addFood">＋ Add food</button><button class="btn snap-btn" id="snapFood" aria-label="Snap a photo of food">📷</button></div>
+    <div class="btn-row"><button class="btn small" id="foodCheck" ${foodImportBusy ? 'disabled' : ''}>${foodImportBusy ? 'Checking…' : '⟳ Check for Coach updates'}</button></div>`;
   const go = d => { foodDate = d > todayStr() ? todayStr() : d; render(); };
   $('#fPrev').onclick = () => go(dateAdd(foodDate, -1));
   $('#fNext').onclick = () => go(dateAdd(foodDate, 1));
   $('#fDate').onchange = ev => ev.target.value && go(ev.target.value);
   const h = new Date().getHours(), defMeal = h < 11 ? 'breakfast' : h < 15 ? 'lunch' : h < 21 ? 'dinner' : 'snack';
   $('#addFood').onclick = () => foodSheet(null, defMeal);
+  $('#snapFood').onclick = () => snapSheet(defMeal);
+  $('#foodCheck').onclick = () => checkFoodImport(true);
+  el.querySelectorAll('[data-snapdel]').forEach(b => b.onclick = () => removeFoodSnap(b.dataset.snapdel));
   el.querySelectorAll('[data-addmeal]').forEach(b => b.onclick = () => foodSheet(null, b.dataset.addmeal));
   el.querySelectorAll('.food-row').forEach(r => r.onclick = () => foodSheet(db.food.entries.find(e => String(e.id) === r.dataset.id)));
   if ($('#setTargets')) $('#setTargets').onclick = targetsSheet;
@@ -2267,7 +2302,7 @@ function bindCoachSettings(){
     const ok = await Sync.push(true);
     if (!ok && !navigator.onLine) return;
     render();
-    if (ok) { portalCheckedAt = 0; checkPortalLabs(false); }
+    if (ok) { portalCheckedAt = 0; checkPortalLabs(false); foodImportCheckedAt = 0; checkFoodImport(false); }
   };
   $('#planCheck').onclick = () => Coach.check(true);
 }
@@ -3028,6 +3063,19 @@ async function compressPhoto(file){
     return {blob, w: big.w, h: big.h, thumb};
   } finally { URL.revokeObjectURL(url); }
 }
+/** Food photos: long edge 1280 px JPEG. Canvas export drops EXIF, so GPS is not uploaded. */
+async function compressFoodPhoto(file){
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    const big = drawScaled(img, 1280);
+    let blob = await new Promise(r => big.cv.toBlob(r, 'image/jpeg', 0.82));
+    if (blob && blob.size > 900000) blob = await new Promise(r => big.cv.toBlob(r, 'image/jpeg', 0.7));
+    if (!blob) throw new Error('encode');
+    const thumb = drawScaled(img, 220).cv.toDataURL('image/jpeg', 0.62);
+    return {blob, w: big.w, h: big.h, thumb};
+  } finally { URL.revokeObjectURL(url); }
+}
 const blobB64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
 const Photos = {
   busy: {},
@@ -3119,6 +3167,252 @@ function renderPhotos(el){
   });
 }
 
+/* ----- food photos: private repo food-inbox/YYYY-MM-DD/<id>.jpg + <id>.json, thumbs on this phone only ----- */
+const FOOD_THUMB_KEY = 'liftlog.foodthumbs';
+const FOOD_INBOX_OK = /^food-inbox\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9._-]+$/;
+const nowHM = () => { const d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+const FoodThumbs = {
+  all(){ try { return JSON.parse(localStorage.getItem(FOOD_THUMB_KEY)) || {}; } catch (e) { return {}; } },
+  get(id){ return this.all()[id] || null; },
+  put(id, url){
+    const m = this.all(); m[id] = url;
+    const keys = Object.keys(m);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 40))) delete m[k];
+    try { localStorage.setItem(FOOD_THUMB_KEY, JSON.stringify(m)); } catch (e) {}
+  },
+  drop(id){ const m = this.all(); if (!m[id]) return; delete m[id]; try { localStorage.setItem(FOOD_THUMB_KEY, JSON.stringify(m)); } catch (e) {} }
+};
+const FoodBlobs = {
+  _p: null,
+  open(){
+    if (this._p) return this._p;
+    this._p = new Promise((res, rej) => {
+      if (!window.indexedDB) { rej(new Error('no idb')); return; }
+      const r = indexedDB.open('liftlog-food', 1);
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('snaps')) r.result.createObjectStore('snaps'); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error || new Error('idb'));
+    });
+    return this._p;
+  },
+  async put(id, blobs){
+    const db = await this.open();
+    await new Promise((res, rej) => {
+      const tx = db.transaction('snaps', 'readwrite');
+      tx.objectStore('snaps').put(blobs, id);
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  },
+  async get(id){
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const tx = db.transaction('snaps', 'readonly');
+      const q = tx.objectStore('snaps').get(id);
+      q.onsuccess = () => res(q.result || null);
+      q.onerror = () => rej(q.error);
+    });
+  },
+  async del(id){
+    const db = await this.open();
+    await new Promise((res, rej) => {
+      const tx = db.transaction('snaps', 'readwrite');
+      tx.objectStore('snaps').delete(id);
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  }
+};
+const FoodInbox = {
+  busy: false, again: false,
+  url(path){ return `https://api.github.com/repos/${Sync.owner}/${Sync.repo}/contents/${path}`; },
+  async putFile(path, content, message){
+    const url = this.url(path);
+    let sha;
+    const got = await fetch(url + '?t=' + Date.now(), {headers: Sync.headers(), cache: 'no-store'});
+    if (got.status !== 404) {
+      if (!got.ok) throw {status: got.status, body: await got.json().catch(() => ({}))};
+      sha = (await got.json()).sha;
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const body = {message, content}; if (sha) body.sha = sha;
+      const res = await fetch(url, {method: 'PUT', headers: {...Sync.headers(), 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      if (res.ok) return;
+      if ((res.status === 409 || res.status === 422) && attempt === 0) {
+        const again = await fetch(url + '?t=' + Date.now(), {headers: Sync.headers(), cache: 'no-store'});
+        sha = again.ok ? (await again.json()).sha : undefined;
+        continue;
+      }
+      throw {status: res.status, body: await res.json().catch(() => ({}))};
+    }
+  },
+  async deleteFile(path){
+    if (!FOOD_INBOX_OK.test(path)) return true;
+    const url = this.url(path);
+    const got = await fetch(url + '?t=' + Date.now(), {headers: Sync.headers(), cache: 'no-store'});
+    if (got.status === 404) return true;
+    if (!got.ok) return false;
+    const sha = (await got.json()).sha;
+    if (!sha) return false;
+    const res = await fetch(url, {method: 'DELETE', headers: {...Sync.headers(), 'Content-Type': 'application/json'}, body: JSON.stringify({message: `Remove processed food photo ${path}`, sha})});
+    return res.ok || res.status === 404;
+  },
+  async uploadSnap(snap){
+    const blobs = await FoodBlobs.get(snap.id);
+    if (!blobs || !blobs.length || !Sync.enabled) return false;
+    if (!navigator.onLine) return false;
+    for (let i = 0; i < snap.photos.length; i++) {
+      if (!blobs[i]) throw new Error('missing photo');
+      await this.putFile(`food-inbox/${snap.date}/${snap.photos[i]}`, await blobB64(blobs[i]), `Add food photo ${snap.date} ${snap.id}`);
+    }
+    const side = {id: snap.id, date: snap.date, time: snap.time, meal: snap.meal, note: snap.note || '', photos: snap.photos};
+    await this.putFile(`food-inbox/${snap.date}/${snap.id}.json`, Sync.b64(JSON.stringify(side)), `Add food photo ${snap.date} ${snap.id}`);
+    if (snap.status !== 'needs_info') snap.status = 'pending';
+    save();
+    try { await FoodBlobs.del(snap.id); } catch (e) {}
+    return true;
+  },
+  async retryQueued(){
+    if (!Sync.enabled || !navigator.onLine) return;
+    for (const s of (db.food.snaps || []).filter(x => x && x.status === 'queued')) {
+      try { if (await this.uploadSnap(s)) toast('✓ Food photo sent'); }
+      catch (e) { toast(e && e.status ? Sync.explain(e.status, e.body) : 'Will retry the food photo'); break; }
+    }
+  },
+  async drainTrash(){
+    if (!Sync.enabled || !navigator.onLine) return;
+    const curTrash = (db.food.inboxTrash || []).filter(p => FOOD_INBOX_OK.test(p));
+    const left = [];
+    for (const p of curTrash) {
+      try { if (!(await this.deleteFile(p))) left.push(p); }
+      catch (e) { left.push(p); }
+    }
+    if (left.length !== (db.food.inboxTrash || []).length || left.some((p, i) => p !== (db.food.inboxTrash || [])[i])) {
+      db.food.inboxTrash = left; save();
+    }
+  },
+  async kick(){
+    if (!Sync.enabled) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    try { await this.retryQueued(); await this.drainTrash(); }
+    finally {
+      this.busy = false;
+      const sheetOpen = $('#sheetWrap') && !$('#sheetWrap').classList.contains('hidden');
+      if (!sheetOpen && tab === 'track' && trackMode === 'food' && cur().v === 'track') render();
+      if (this.again) { this.again = false; this.kick(); }
+    }
+  }
+};
+function snapSheet(meal){
+  let sel = MEALS.some(m => m[0] === meal) ? meal : 'snack';
+  const picks = [];
+  const on = Sync.enabled;
+  const revoke = () => { for (const p of picks) URL.revokeObjectURL(p.url); picks.length = 0; };
+  openSheet(`<h2>Snap food</h2>
+    <p class="note" style="margin-top:0">Coach logs this on ${esc(fmtDay(foodDate, true))}.</p>
+    ${on ? '' : `<div class="card muted-card">Turn on Coach Sync (Settings) to snap food. Photos are stored only in your private <b>lift-log-data</b> repo, never on the public site.</div>`}
+    <div class="seg" id="snapMeals">${MEALS.map(([m, l]) => `<button type="button" data-m="${m}" class="${sel === m ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <label class="form-label">Note for Coach</label>
+    <input class="text-input" id="snapNote" maxlength="300" placeholder="2 slices, ate half the fries" autocomplete="off" ${on ? '' : 'disabled'}>
+    <div class="snap-picks" id="snapPicks"></div>
+    <div class="btn-row"><button type="button" class="btn" id="snapCam" ${on ? '' : 'disabled'}>Take photo</button><button type="button" class="btn" id="snapLib" ${on ? '' : 'disabled'}>Choose photos</button></div>
+    <input id="snapCamIn" type="file" accept="image/*" capture="environment" hidden ${on ? '' : 'disabled'}>
+    <input id="snapLibIn" type="file" accept="image/*" multiple hidden ${on ? '' : 'disabled'}>
+    <div class="btn-row"><button type="button" class="btn primary" id="snapSend" ${on ? '' : 'disabled'}>Send to Coach</button></div>
+    <p class="note">Shrunk to 1280 px JPEG, location data removed. On iPhone, Take photo is one camera shot. Choose photos can be several.</p>
+    <div class="btn-row"><button type="button" class="btn small" id="snapCancel">Cancel</button></div>`);
+  snapCleanup = revoke;
+  const paint = () => {
+    const box = $('#snapPicks'); if (!box) return;
+    box.innerHTML = picks.map((p, i) => `<div class="p"><img src="${p.url}" alt=""><button type="button" data-rm="${i}" aria-label="Remove photo">✕</button></div>`).join('');
+    box.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { const i = +b.dataset.rm; URL.revokeObjectURL(picks[i].url); picks.splice(i, 1); paint(); });
+  };
+  const add = list => {
+    let extra = false;
+    for (const f of list) {
+      if (!f || (f.type && f.type.indexOf('image/') !== 0)) continue;
+      if (picks.length >= 6) { extra = true; break; }
+      picks.push({file: f, url: URL.createObjectURL(f)});
+    }
+    if (extra) toast('6 photos max');
+    paint();
+  };
+  $('#sheet').querySelectorAll('#snapMeals button').forEach(b => b.onclick = () => {
+    sel = b.dataset.m;
+    $('#sheet').querySelectorAll('#snapMeals button').forEach(x => x.classList.toggle('on', x.dataset.m === sel));
+  });
+  if ($('#snapCam')) $('#snapCam').onclick = () => $('#snapCamIn') && $('#snapCamIn').click();
+  if ($('#snapLib')) $('#snapLib').onclick = () => $('#snapLibIn') && $('#snapLibIn').click();
+  if ($('#snapCamIn')) $('#snapCamIn').onchange = () => { add(Array.from($('#snapCamIn').files || [])); $('#snapCamIn').value = ''; };
+  if ($('#snapLibIn')) $('#snapLibIn').onchange = () => { add(Array.from($('#snapLibIn').files || [])); $('#snapLibIn').value = ''; };
+  $('#snapCancel').onclick = () => closeSheet();
+  $('#snapSend').onclick = async () => {
+    if (!Sync.enabled) { toast('Turn on Coach Sync first'); return; }
+    if (!picks.length) { toast('Add a photo first'); return; }
+    const note = $('#snapNote').value.trim().slice(0, 300);
+    $('#snapSend').disabled = true; $('#snapSend').textContent = 'Preparing…';
+    const compressed = [];
+    try { for (const p of picks) compressed.push(await compressFoodPhoto(p.file)); }
+    catch (e) { $('#snapSend').disabled = false; $('#snapSend').textContent = 'Send to Coach'; toast('Could not read that photo'); return; }
+    const id = uid();
+    const photos = compressed.map((_, i) => i === 0 ? id + '.jpg' : id + '-' + (i + 1) + '.jpg');
+    db.food.snaps.push({id, date: foodDate, time: nowHM(), meal: sel, note, photos, status: 'queued', question: '', at: new Date().toISOString()});
+    FoodThumbs.put(id, compressed[0].thumb);
+    save();
+    try { await FoodBlobs.put(id, compressed.map(c => c.blob)); } catch (e) {}
+    snapCleanup = null; revoke(); closeSheet(); render();
+    toast(navigator.onLine ? 'Sending to Coach…' : 'Saved on this phone · will send when online');
+    FoodInbox.kick();
+  };
+}
+function removeFoodSnap(id){
+  const s = (db.food.snaps || []).find(x => x.id === id);
+  if (!s) return;
+  if (!confirm('Remove this photo? Coach will not log it.')) return;
+  db.food.snaps = db.food.snaps.filter(x => x.id !== id);
+  if (!db.food.coachApplied.includes(id)) db.food.coachApplied.push(id);
+  const paths = [`food-inbox/${s.date}/${s.id}.json`].concat((s.photos || []).map(n => `food-inbox/${s.date}/${n}`)).filter(p => FOOD_INBOX_OK.test(p));
+  db.food.inboxTrash = [...new Set((db.food.inboxTrash || []).concat(paths))];
+  FoodThumbs.drop(id);
+  save();
+  FoodBlobs.del(id).catch(() => {});
+  render();
+  FoodInbox.kick();
+}
+/** fetch data/food-import.json from lift-log-data (needs Coach Sync). Silent unless manual. */
+async function checkFoodImport(manual){
+  if (!Sync.enabled) { if (manual) toast('Turn on Coach Sync first'); return false; }
+  if (!navigator.onLine) { if (manual) toast('Offline · try again when online'); return false; }
+  if (foodImportBusy) return false;
+  if (!manual && Date.now() - foodImportCheckedAt < 2 * 60e3) return false;
+  if (typeof applyFoodImport !== 'function') { if (manual) toast('Food import is unavailable'); return false; }
+  foodImportBusy = true; foodImportCheckedAt = Date.now();
+  if (manual && tab === 'track' && trackMode === 'food') render();
+  try {
+    const res = await fetch(`https://api.github.com/repos/${Sync.owner}/${Sync.repo}/contents/data/food-import.json?t=${Date.now()}`,
+      {headers: {...Sync.headers(), 'Accept': 'application/vnd.github.raw+json'}, cache: 'no-store'});
+    if (res.status === 404) { if (manual) toast('No Coach food update yet'); return false; }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const r = applyFoodImport(db.food, await res.json(), {id: uid});
+    if (r.applied) {
+      for (const d of r.dates || []) recomputeAdherence(d);
+      if (r.remove && r.remove.length) db.food.inboxTrash = [...new Set((db.food.inboxTrash || []).concat(r.remove))];
+      save();
+      FoodInbox.kick();
+      if (r.added) toast(`✓ Coach logged ${r.added} food${r.added > 1 ? 's' : ''}`);
+      else if (r.needsInfo) toast('Coach has a question on a food photo');
+      else if (manual) toast('No new Coach food updates');
+    } else if (manual) toast(r.error ? 'Food import file is invalid' : 'No new Coach food updates');
+    return !!r.applied;
+  } catch (e) {
+    if (manual) toast('Could not fetch the Coach food update');
+    return false;
+  } finally {
+    foodImportBusy = false;
+    if (tab === 'track' && trackMode === 'food') render();
+  }
+}
 function checkPhase(){
   if (needsPhase() && stacks.workout[0].v !== 'phase') {
     stacks.workout = [{v:'phase'}];
@@ -3152,12 +3446,14 @@ if (mcParam) {
 }
 maybeAutoOpenWorkout();
 render();
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkPhase(); Sync.retryPending(); Coach.check(); maybeAutoSyncLabs(); checkPortalLabs(false); } });
-window.addEventListener('online', () => { Sync.retryPending(); Coach.check(); checkPortalLabs(false); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkPhase(); Sync.retryPending(); Coach.check(); maybeAutoSyncLabs(); checkPortalLabs(false); checkFoodImport(false); FoodInbox.kick(); } });
+window.addEventListener('online', () => { Sync.retryPending(); Coach.check(); checkPortalLabs(false); checkFoodImport(false); FoodInbox.kick(); });
 Sync.retryPending();
 Coach.check();
 if (!mcParam) maybeAutoSyncLabs();
 checkPortalLabs(false);
+checkFoodImport(false);
+FoodInbox.kick();
 if (Rest.st) { Rest.loop(); Rest.tick(); }
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // When a new version's service worker takes over, reload once so the new code runs.
