@@ -145,7 +145,7 @@ if (ex.entries.length !== exCount) fail('example re-import changed the log');
 
 const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-if (!sw.includes("'liftlog-v8-5'")) fail('service worker cache should be liftlog-v8-5');
+if (!sw.includes("'liftlog-v8-6'")) fail('service worker cache should be liftlog-v8-6');
 if (!sw.includes('./food-import.js')) fail('food-import.js is not precached');
 if (!html.includes('food-import.js')) fail('index.html does not load food-import.js');
 

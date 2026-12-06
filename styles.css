@@ -570,3 +570,37 @@ body.has-rest #toast{bottom:calc(var(--tabh) + var(--sab) + 112px)}
 .snap-picks .p{position:relative;width:72px;height:72px;border-radius:14px;overflow:hidden;flex:none;background:var(--card2)}
 .snap-picks img{width:100%;height:100%;object-fit:cover}
 .snap-picks button{position:absolute;top:4px;right:4px;width:28px;height:28px;border-radius:50%;background:rgba(11,13,18,.78);color:#fff;font-size:13px}
+
+/* v8.6: superset groups */
+.ss-card{background:var(--card);border-radius:18px;border:1px solid color-mix(in srgb,var(--c) 50%,transparent);overflow:hidden;text-align:left;width:100%}
+.ss-card:active{background:var(--card2)}
+.ss-k{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--c);padding:12px 12px 2px}
+.ss-line{display:flex;align-items:center;gap:10px;padding:8px 12px}
+.ss-line + .ss-line{box-shadow:inset 0 1px 0 var(--line)}
+.ss-line .main{flex:1;min-width:0}
+.ss-line .name{font-size:16px;font-weight:800;line-height:1.2}
+.ss-line .meta{font-size:13px;color:var(--muted);margin-top:3px}
+.ss-line .chev{color:#4a5263;flex:none}
+.ss-tag{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:22px;padding:0 6px;margin-right:6px;border-radius:7px;font-size:12px;font-weight:800;background:color-mix(in srgb,var(--c) 22%,transparent);color:var(--c);vertical-align:1px}
+.ss-rest{font-size:12.5px;font-weight:700;color:var(--muted);padding:4px 12px 12px}
+.demo-thumb.ss-mini{width:48px;height:48px;border-radius:12px}
+.ss-banner{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--card);border-radius:16px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--c) 35%,transparent)}
+.ss-banner b{display:block;font-size:18px;line-height:1.2}
+.ss-banner span{display:block;margin-top:3px;font-size:12px;font-weight:700;color:var(--muted);line-height:1.3}
+.ss-rest-side{text-align:right;flex:none}
+.ss-rest-side b{color:var(--text)}
+.ss-set{background:var(--card);border-radius:18px;padding:8px 10px 10px;margin-top:12px;border:1px solid rgba(255,255,255,.04)}
+.ss-set-h{display:flex;align-items:center;gap:8px;padding:4px 4px 2px}
+.ss-set-h .k{flex:1;font-size:13px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.ss-ex{padding:10px 0 4px}
+.ss-ex + .ss-ex{box-shadow:inset 0 1px 0 var(--line);margin-top:6px}
+.ss-ex-h{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.ss-ex-h .main{flex:1;min-width:0}
+.ss-ex-h .name{font-size:16px;font-weight:800;line-height:1.25}
+.ss-group-name{display:block;margin-top:2px;font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.ss-hint{margin-top:3px;font-size:12.5px;font-weight:700;color:#c9cfdb}
+.ss-note{font-size:13px;line-height:1.35;color:#dfe4ec;background:rgba(61,220,151,.08);border:1px solid rgba(61,220,151,.22);border-radius:12px;padding:8px 10px;margin:0 0 8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ss-inputs{display:grid;grid-template-columns:1fr 1fr 40px;gap:8px;align-items:center}
+.ss-ex .sn{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;background:var(--card2);font-weight:800;font-size:15px;color:var(--muted);justify-self:center}
+.ss-ex.filled .sn{background:var(--c);color:#0b0d12}
+.ss-ex.done .sn{background:var(--green);color:#06140d}
