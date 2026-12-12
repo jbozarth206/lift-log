@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "version": 1,
+  "message": "Sample only. Not a training plan. Shows superset keys, including a pair split across back and chest.",
+  "phases": {
+    "recomp": {
+      "back": {
+        "upper": [
+          {"name": "Lat Pulldown", "sets": 3, "reps": [8, 12], "rest": 0, "superset": "A", "notes": "First exercise of the pair."},
+          {"name": "Seated Cable Row", "sets": 2, "reps": [8, 12], "rest": 0, "superset": "B"},
+          {"name": "Straight-Arm Pulldown", "sets": 2, "reps": [12, 15], "rest": 45, "superset": "B"}
+        ]
+      },
+      "chest": {
+        "upper": [
+          {"name": "Incline DB Press", "sets": 3, "reps": [8, 12], "rest": 60, "superset": "A", "notes": "Second exercise. Same key, different block."}
+        ]
+      },
+      "arms": {
+        "all": [
+          {"name": "Curl", "sets": 2, "reps": [8, 12], "rest": 0, "superset": "C"},
+          {"name": "Pushdown", "sets": 2, "reps": [8, 12], "rest": 0, "superset": "C"},
+          {"name": "Hammer Curl", "sets": 2, "reps": [10, 12], "rest": 45, "superset": "C"}
+        ]
+      }
+    }
+  },
+  "prescriptions": {
+    "Lat Pulldown": {
+      "sets": [{"weight": 100, "reps": 10}, {"weight": 100, "reps": 10}, {"weight": 100, "reps": 10}],
+      "note": "Sample target.",
+      "updated": "2026-12-06",
+      "phase": "recomp",
+      "superset": "A"
+    },
+    "Incline DB Press": {
+      "sets": [{"weight": 40, "reps": 10}, {"weight": 40, "reps": 10}, {"weight": 40, "reps": 10}],
+      "note": "Sample target. Per hand.",
+      "updated": "2026-12-06",
+      "phase": "recomp",
+      "superset": "A"
+    }
+  }
+}
