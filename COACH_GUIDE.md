@@ -24,7 +24,7 @@ gh api 'repos/jbozarth206/lift-log-data/commits?path=data/liftlog.json&per_page=
 ### Data format (same as the app's backup export)
 ```jsonc
 {
-  "app": "liftlog", "appVersion": "8.5",
+  "app": "liftlog", "appVersion": "8.6",
   "exportedAt": "2026-11-11T18:40:00.000Z",      // when the phone pushed it
   "version": 13,                                  // data schema version (13 = app 8.2, adds settings.autoOpenWorkout; coach.schedule is the phone's copy of plan.json schedule)
   "phase": {"id": "bulk", "start": "2026-11-11"}, // current 4-week block (bulk|cut|recomp), null if not chosen yet
@@ -134,6 +134,7 @@ gh api 'repos/jbozarth206/lift-log-data/commits?path=data/liftlog.json&per_page=
 - **App 8.3 (still data version 13)**: form demos on every workout card. Nothing in his log changes and no backup is written for this update. Pictures come from the app's catalog by exercise name. An optional `demo` on a plan exercise (slug, relative image, or https URL) overrides that match when you next publish a higher `version`. Schema: PLAN_SCHEMA.md › "Additions in app 8.3". Leave `demo` off for lifts he already has.
 - **App 8.4 (still data version 13)**: common-foods picker on Add food. The catalog is in the app (`foods-data.js`), not in his log. `food.custom` (missing means none) is foods he saved himself: `{id, name, srv, kcal, p, c, f}` and optional `g` (grams in one serving). An entry logged from the picker may also have `foodId` and `lib` (the one-serving base and the multiplier). Ignore those for totals; `name`, `qty`, `kcal`, `p`, `c`, and `f` are still the logged line. No backup is written for this update.
 - **App 8.5 (still data version 13)**: food photos. He snaps a meal in the food log; the phone uploads JPEGs and a sidecar under `food-inbox/` in lift-log-data. You write estimates to `data/food-import.json` only (section 2e). `normFood` adds `food.snaps`, `food.coachApplied`, `food.coachImport` and `food.inboxTrash` when they are missing. No backup is written for this update. Nothing already saved is rewritten.
+- **App 8.6 (still data version 13)**: supersets. Optional `superset` on a list item or a prescription groups those exercises into one logging block (section 2f). Sets are still stored on each exercise id. No backup is written. Nothing already saved is rewritten.
 - **Profile**: `profile.height` is in **inches** (e.g. 70 = 5′10″), or `null` if not set. BMI = `703 × weight / height²`.
 - **Meal-plan logging (app 8.0+)**: food entries logged from your meal plan carry `plan`:
   ```jsonc
@@ -178,6 +179,7 @@ Tips:
 - Use the exercise `id` (from the data) for exercises he already logs, so his history stays attached. Use only a `name` for brand-new exercises.
 - Keep each focus at 4–6 exercises. Bulk = heavier compounds (about 4–5 × 4–8, 2–4 min rest). Cut = 3–4 × 10–15, 45–75 s rest, more machines and isolation. Body Recomp = compounds about 4 × 6–12 and isolation 3 × 10–15, rest about 120 s compound / 75 s isolation when you omit `rest`. Publish it under `phases.recomp` (and `nutrition.recomp`, `meals.recomp`) the same way as bulk and cut. The app shows the label **Body Recomp**.
 - `notes` are short cues (≤400 chars) that he sees on the logging screen.
+- `superset` (app 8.6+, optional) pairs or tri-sets exercises, including across blocks. See section 2f. Leave it off and the card logs alone.
 - `demo` (app 8.3+, optional) pins the form animation for that exercise. Leave it off unless the name would miss the built-in catalog or you want a specific picture. A slug (`"incline-db-press"`), a relative image path, or an `https` GIF/WebP URL. Same public-plan privacy rules. See PLAN_SCHEMA.md.
 - Base progression on his recent top sets and estimated 1RM (Epley: `w × (1 + r/30)`).
 
@@ -243,6 +245,24 @@ You may write **only** `data/food-import.json` in lift-log-data, plus delete inb
 **Cleanup.** After `photo_id` is in `food-import.json` with `items` (not a `needs_info` row waiting on an answer), you may delete `food-inbox/<date>/<id>.json` and the JPEGs named on that entry. The phone also deletes those paths after it imports the photo, and treats a 404 as already gone. Leave `needs_info` photos in the inbox until you append the real items. Never delete a photo whose `photo_id` is not yet in `food-import.json`.
 
 On each weekday review, process new sidecars before you change the meal plan. If the inbox is empty, say so and do not touch `food-import.json`.
+
+## 2f. Supersets (app 8.6+)
+
+Use this when two or three exercises are one round (a superset or a tri-set), including when they had to live in different blocks. Schema and validator rules are in PLAN_SCHEMA.md › "Additions in app 8.6". A worked sample with no real training data is `tools/fixtures/superset-plan.json`.
+
+Put the same `superset` key on each member. `"A"` on Lat Pulldown in `back.upper` and `"A"` on Incline DB Press in `chest.upper` is one group. `"B"` on Seated Cable Row and Straight-Arm Pulldown in the same list is another. The workout list shows them as one card labeled **A1 / A2** (or A1 / A2 / A3). Opening either exercise shows Set 1 with a weight and reps row for each, then Set 2, and so on. Each row has its own last-time and target hint and its own form demo. The rest timer starts after the whole round, using the longest `rest` in the group. His Settings rest override still replaces that and runs once per round.
+
+Saving writes each exercise's sets under that exercise's id. History, PRs, Coach targets, auto progression, and Coach Sync do not change. A plan with no `superset` field looks the same as it did before 8.6.
+
+Rules that matter when you publish:
+
+- The key is one letter plus up to 7 letters or digits. Use `A`, `B`, `C`. It is case-sensitive and unique **per phase**: a second pair in `recomp` needs a different letter. The same letter in `bulk` is a different group.
+- A group is 2 or 3 exercises. One member fails validation. Four or more fails validation.
+- One exercise, one key, per phase. The same id in two focuses must use the same key or none.
+- On a prescription, set `phase` when the pair exists in only one phase. Prefer the list item: that is what pins the pair to one block. A copy of the exercise that omits the key (Back Mid, when the key is on Back Upper) stays a normal card. The prescription key is only the fallback when no list item sets one, and then the group shows on the first list that contains the exercise. If both are set, they must match.
+- Label order is fixed: back, then chest, then legs, shoulders, arms; then focus order; then list order. You cannot make a chest exercise `A1` ahead of a back exercise that shares the key.
+- `rest: 0` on the first member and the round length on the last member matches how the timer works (it uses the longest). Different set counts are allowed; later rounds drop the shorter exercise. The validator warns.
+- Bump `version` when you add the key. Validate with `python3 tools/validate_plan.py`. The check prints `supersets: N group(s)` and errors on a singleton, a conflict, or an unknown exercise.
 
 ## 3. Review cadence: every weekday (Mon–Fri)
 

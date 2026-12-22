@@ -1,9 +1,9 @@
-const CACHE = 'liftlog-v8-5';
+const CACHE = 'liftlog-v8-6';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './demos.js', './assets/demos/catalog.js',
   './foods-data.js', './foods.js', './food-import.js',
-  './styles.css?v=85', './app.js?v=85', './demos.js?v=85', './assets/demos/catalog.js?v=85',
-  './foods-data.js?v=85', './foods.js?v=85', './food-import.js?v=85',
-  './mychart.js', './mychart.config.js', './mychart.js?v=85', './mychart.config.js?v=85', './manifest.webmanifest',
+  './styles.css?v=86', './app.js?v=86', './demos.js?v=86', './assets/demos/catalog.js?v=86',
+  './foods-data.js?v=86', './foods.js?v=86', './food-import.js?v=86',
+  './mychart.js', './mychart.config.js', './mychart.js?v=86', './mychart.config.js?v=86', './manifest.webmanifest',
   './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'];
 // Form-demo frames (assets/demos/*.webp) are not precached. The fetch handler below
 // runtime-caches them on first view so a gym with no signal still has the ones already opened.

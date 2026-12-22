@@ -10,7 +10,10 @@ Checks:
     (compares with `git show origin/main:plan.json` unless --prev/--no-prev is given)
   - every exercise has a name or id, sets 1-20, reps [min, max] 1-100, rest 0-900 s
   - optional "demo": a catalog slug, a relative image path, or an https image/gif URL
-  - optional "prescriptions": {exerciseId: {sets: [{weight, reps}], note, updated, phase}}
+  - optional "superset": a shared group key ("A") on list items and prescriptions.
+    Same key in one phase = one pair or tri-set, even across body-group blocks.
+    Errors: one member, more than 3, conflicting keys, unknown exercise references.
+  - optional "prescriptions": {exerciseId: {sets: [{weight, reps}], note, updated, phase, superset}}
   - optional "meals" (per-phase meal template, swaps, groceries) and "daily"
     (cardio, targets, targetsByPhase, supplements with optional phase, photoDay)
   - optional "schedule" (per-phase or default weekday/date workout and rest days,
@@ -35,7 +38,8 @@ FOCUSES = {
     'arms': {'biceps', 'triceps', 'forearms', 'all'},
 }
 ARM_HOSTS = {'back', 'chest'}
-ALLOWED_KEYS = {'id', 'name', 'sets', 'reps', 'rest', 'notes', 'arm', 'demo'}
+ALLOWED_KEYS = {'id', 'name', 'sets', 'reps', 'rest', 'notes', 'arm', 'demo', 'superset'}
+SUPERSET_RE = re.compile(r'^[A-Za-z][A-Za-z0-9]{0,7}$')
 
 
 MEAL_SLOTS = {'breakfast', 'lunch', 'dinner', 'snack'}
@@ -277,6 +281,154 @@ def check_schedule(s, errors, warns):
     return n
 
 
+def superset_value(raw, where, errors):
+    """Return a cleaned group key, or None when the value is not a key."""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if SUPERSET_RE.fullmatch(s):
+            return s
+    shown = raw if isinstance(raw, str) else type(raw).__name__
+    errors.append(f'{where}: "superset" must be a shared group key like "A" (one letter, then up to 7 letters or digits), not {shown!r}')
+    return None
+
+
+def _ss_ident(eid, name):
+    if isinstance(eid, str) and eid.strip():
+        return 'id:' + eid.strip()
+    if isinstance(name, str) and name.strip():
+        return 'name:' + name.strip().lower()
+    return None
+
+
+def _ss_label(eid, name, ident):
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    if isinstance(eid, str) and eid.strip():
+        return eid.strip()
+    return ident
+
+
+def check_supersets(plan, errors, warns):
+    """Group optional superset keys within each phase. Returns how many groups were found."""
+    phases = plan.get('phases')
+    if not isinstance(phases, dict):
+        return 0
+    data = {}
+    for ph in phases:
+        if ph not in PHASES:
+            continue
+        data[ph] = {'id_to': {}, 'name_to': {}, 'label': {}, 'key': {}, 'sets': {}, 'members': {}}
+
+    def register(ph, eid, name, sets):
+        d = data[ph]
+        ident = None
+        if isinstance(eid, str) and eid.strip() and eid.strip() in d['id_to']:
+            ident = d['id_to'][eid.strip()]
+        elif isinstance(name, str) and name.strip() and name.strip().lower() in d['name_to']:
+            ident = d['name_to'][name.strip().lower()]
+        else:
+            ident = _ss_ident(eid, name)
+        if not ident:
+            return None
+        if isinstance(eid, str) and eid.strip():
+            d['id_to'][eid.strip()] = ident
+        if isinstance(name, str) and name.strip():
+            d['name_to'].setdefault(name.strip().lower(), ident)
+        d['label'].setdefault(ident, _ss_label(eid, name, ident))
+        if isinstance(sets, int) and not isinstance(sets, bool) and ident not in d['sets']:
+            d['sets'][ident] = sets
+        return ident
+
+    def assign(ph, ident, key, where):
+        d = data[ph]
+        prev = d['key'].get(ident)
+        if prev and prev != key:
+            errors.append(f'{where}: superset "{key}" conflicts with "{prev}" already set on {d["label"].get(ident, ident)} in {ph}')
+            return
+        if prev == key:
+            return
+        d['key'][ident] = key
+        d['members'].setdefault(key, []).append(ident)
+
+    for ph, groups in phases.items():
+        if ph not in data or not isinstance(groups, dict):
+            continue
+        for g, focuses in groups.items():
+            if not isinstance(focuses, dict):
+                continue
+            for f, items in focuses.items():
+                if not isinstance(items, list):
+                    continue
+                for n, it in enumerate(items, 1):
+                    if not isinstance(it, dict):
+                        continue
+                    where = f'{ph}.{g}.{f}[{n}]'
+                    ident = register(ph, it.get('id'), it.get('name'), it.get('sets') if isinstance(it.get('sets'), int) else None)
+                    if 'superset' not in it:
+                        continue
+                    key = superset_value(it.get('superset'), where, errors)
+                    if not key:
+                        continue
+                    if not ident:
+                        errors.append(f'{where}: "superset" is set but this entry has no name or id')
+                        continue
+                    assign(ph, ident, key, where)
+
+    rx = plan.get('prescriptions')
+    if isinstance(rx, dict):
+        for key_id, p in rx.items():
+            if not isinstance(p, dict) or 'superset' not in p:
+                continue
+            where = f'prescriptions["{key_id}"]'
+            skey = superset_value(p.get('superset'), where, errors)
+            if not skey:
+                continue
+            if p.get('phase') in PHASES:
+                phs = [p['phase']]
+            else:
+                phs = list(data.keys())
+            named = p.get('name') if isinstance(p.get('name'), str) else None
+            for ph in phs:
+                if ph not in data:
+                    errors.append(f'{where}: superset "{skey}" is limited to phase "{ph}", which is not in phases')
+                    continue
+                d = data[ph]
+                ident = None
+                known = False
+                if isinstance(key_id, str) and key_id.strip() in d['id_to']:
+                    ident = d['id_to'][key_id.strip()]
+                    known = True
+                elif isinstance(key_id, str) and key_id.strip().lower() in d['name_to']:
+                    ident = d['name_to'][key_id.strip().lower()]
+                    known = True
+                elif named and named.strip().lower() in d['name_to']:
+                    ident = d['name_to'][named.strip().lower()]
+                    known = True
+                if not known:
+                    errors.append(f'{where}: superset "{skey}" references unknown exercise "{key_id}" in {ph} (no list item with that id or name)')
+                    continue
+                if isinstance(p.get('sets'), list) and ident not in d['sets']:
+                    d['sets'][ident] = len(p['sets'])
+                assign(ph, ident, skey, where)
+
+    n = 0
+    for ph, d in data.items():
+        for skey, idents in d['members'].items():
+            n += 1
+            labels = [d['label'].get(i, i) for i in idents]
+            if len(idents) == 1:
+                errors.append(f'superset "{skey}" in {ph} has only one member ({labels[0]}). A group needs a pair or a tri-set.')
+            elif len(idents) > 3:
+                errors.append(f'superset "{skey}" in {ph} has {len(idents)} members ({", ".join(labels)}). A group is a pair (2) or a tri-set (3).')
+            else:
+                counts = [d['sets'][i] for i in idents if i in d['sets']]
+                if len(set(counts)) > 1:
+                    warns.append(f'superset "{skey}" in {ph}: members have different set counts ({", ".join(str(c) for c in counts)}). Later rounds only include the longer exercises.')
+            if len(skey) > 3:
+                warns.append(f'superset "{skey}" is shown as {skey}1, {skey}2, …. A single letter ("A") keeps the on-screen label short.')
+    return n
+
+
 def main(argv):
     args = argv[1:]
     path, data_path, prev_path, no_prev = 'plan.json', None, None, False
@@ -349,7 +501,7 @@ def main(argv):
                 if not isinstance(p, dict): errors.append(f'{w} must be an object'); continue
                 rx_count += 1
                 for k in p:
-                    if k not in {'sets', 'note', 'updated', 'phase', 'name'}: warns.append(f'{w}: unknown key "{k}" (ignored)')
+                    if k not in {'sets', 'note', 'updated', 'phase', 'name', 'superset'}: warns.append(f'{w}: unknown key "{k}" (ignored)')
                 sets = p.get('sets')
                 if not isinstance(sets, list) or not 1 <= len(sets) <= 20: errors.append(f'{w}: "sets" must be a list of 1-20 {{"weight", "reps"}} objects'); sets = []
                 for n, st in enumerate(sets, 1):
@@ -426,6 +578,10 @@ def main(argv):
                                 errors.append(f'{w}: "demo" path must be relative, with no ".."')
                             elif not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._~/-]*', d):
                                 errors.append(f'{w}: "demo" must be a slug like "incline-db-press", a relative image path, or an https URL')
+
+    ss_count = check_supersets(plan, errors, warns)
+    if ss_count:
+        print(f'supersets: {ss_count} group(s)')
 
     if not no_prev and isinstance(v, int):
         prev = None
