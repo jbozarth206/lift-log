@@ -9,7 +9,7 @@ const GROUPS = [
   {id:'arms', name:'Arms', color:'#ffc145', icon:'<path d="M5 18c1-5 3-8 6-10l2-3 3 1-1 4c2 1 3 3 3 5 0 2-2 4-5 4H8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>'}
 ];
 const ARM_HOSTS = ['back', 'chest']; // groups that get arm finishers (biceps on back, triceps on chest)
-const APP_VERSION = '8.5';
+const APP_VERSION = '8.6';
 const SEED_PLAN_VERSION = 1; // plan.json v1 == built-in defaults
 const PHASE_DAYS = 28;
 const PHASES = {
@@ -288,6 +288,8 @@ function migrate(d){
   // App 8.5 adds food-photo snaps (food.snaps) and the Coach food-import ledger (food.coachApplied,
   // food.coachImport, food.inboxTrash). normFood creates them when missing. A logged photo may set
   // entry.coach = {photoId, confidence, note}. Photos themselves stay in the private repo. Version stays 13.
+  // App 8.6 groups exercises that share a plan `superset` key. The key lives on plan items and
+  // coach prescriptions. Logged sets stay on each exercise id. Nothing already saved is rewritten. Version stays 13.
   if (!d.habits || typeof d.habits !== 'object' || Array.isArray(d.habits)) d.habits = {};
   if (!Array.isArray(d.photos)) d.photos = [];
   for (const ph of Object.keys(PHASES)) { d.plans[ph] = d.plans[ph] || {}; for (const g of GROUPS) if (!d.plans[ph][g.id]) d.plans[ph][g.id] = buildPlan(ph, g.id, d.exercises); }
@@ -572,6 +574,90 @@ function renderFocus(el, v){
   el.querySelectorAll('.focus-card').forEach(b => b.onclick = () => push({v:'group', g: g.id, focus: b.dataset.f, date: v.date}));
 }
 
+/* ---------- Supersets (app 8.6) ---------- */
+const SUPERSET_RE = /^[A-Za-z][A-Za-z0-9]{0,7}$/;
+function cleanSuperset(v){
+  if (typeof v !== 'string') return '';
+  const s = v.trim();
+  return SUPERSET_RE.test(s) ? s : '';
+}
+function rxSuperset(exId, phase){
+  const rx = db.coach && db.coach.prescriptions && db.coach.prescriptions[exId];
+  if (!rx || (rx.phase && phase && rx.phase !== phase)) return '';
+  return cleanSuperset(rx.superset);
+}
+/**
+ * List-item key wins. A prescription key is used only when no list item for that
+ * exercise in this phase sets a key, so a pair on Back Upper does not also
+ * stick to the same exercise on Back Mid.
+ */
+function effectiveSuperset(item, exId, phase, explicit){
+  const onItem = cleanSuperset(item && item.superset);
+  if (onItem) return onItem;
+  if (explicit && explicit.has(exId)) return '';
+  return rxSuperset(exId, phase);
+}
+/** Phase-wide groups. Order: back, chest, legs, shoulders, arms; then focus; then list order. */
+function supersetIndex(phase){
+  const explicit = new Map(), appearances = [];
+  const scan = (gid, fid) => {
+    for (const e of focusList(gid, fid, phase)) {
+      appearances.push({e, gid, fid});
+      const k = cleanSuperset(e.item && e.item.superset);
+      if (k && !explicit.has(e.id)) explicit.set(e.id, k);
+    }
+  };
+  for (const g of GROUPS) for (const f of FOCUS_META[g.id]) scan(g.id, f.id);
+  for (const g of GROUPS) scan(g.id, 'all');
+  const groups = new Map(), placed = new Map();
+  for (const {e, gid, fid} of appearances) {
+    if (placed.has(e.id)) continue;
+    const key = effectiveSuperset(e.item, e.id, phase, explicit);
+    if (!key) continue;
+    placed.set(e.id, key);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({...e, gid, fid});
+  }
+  return {groups, explicit};
+}
+function supersetContext(exId, phase, gid, fid){
+  const {groups} = supersetIndex(phase);
+  for (const [key, members] of groups) {
+    if (members.length < 2 || !members.some(m => m.id === exId)) continue;
+    if (gid) {
+      const here = focusList(gid, fid, phase).find(e => e.id === exId);
+      if (here) {
+        const onItem = cleanSuperset(here.item && here.item.superset);
+        const placed = members.find(m => m.id === exId);
+        // A copy that doesn't carry the key stays a normal exercise (Back Mid vs Back Upper).
+        if (!onItem && (!placed || placed.item !== here.item)) return null;
+      }
+    }
+    return {key, members};
+  }
+  return null;
+}
+function groupWorkoutBlocks(list, phase){
+  const {groups, explicit} = supersetIndex(phase), emitted = new Set(), blocks = [];
+  for (const e of list) {
+    const key = effectiveSuperset(e.item, e.id, phase, explicit);
+    const members = key && groups.get(key);
+    if (!members || members.length < 2) { blocks.push({kind: 'one', e}); continue; }
+    const onItem = cleanSuperset(e.item && e.item.superset);
+    const placed = members.find(m => m.id === e.id);
+    if (!onItem && (!placed || placed.item !== e.item)) { blocks.push({kind: 'one', e}); continue; }
+    if (emitted.has(key)) continue;
+    emitted.add(key);
+    blocks.push({kind: 'super', key, members});
+  }
+  return blocks;
+}
+function roundRestSecs(members, phase){
+  let n = 0;
+  for (const m of members) n = Math.max(n, restFor(m, phase) || 0);
+  return n;
+}
+
 /* ---------- Workout: Group (exercise list) ---------- */
 function renderGroup(el, v){
   const phase = v.phase === undefined ? curPhase() : v.phase, tp = phase || curPhase();
@@ -583,22 +669,55 @@ function renderGroup(el, v){
   const coachHere = !!(sched && !sched.rest && sched.group === v.g && sched.focus === (v.focus || 'all'));
   setHeader(fname && fname !== 'All' ? `${g.name} · ${fname}` : g.name, `${PHASES[tp].short} · ` + (v.date === todayStr() ? 'Today' : fmtDay(v.date)) + ` · ${doneIds.size}/${list.length} done`,
     `<button class="text-btn" id="editBtn">${v.editing ? 'Done' : 'Edit'}</button>`);
+  const blocks = v.editing ? list.map(e => ({kind: 'one', e})) : groupWorkoutBlocks(list, tp);
+  const shown = new Map();
+  for (const b of blocks) {
+    if (b.kind === 'one') shown.set(b.e.id, b.e);
+    else for (const m of b.members) shown.set(m.id, m);
+  }
+  const loggedToday = exId => db.sessions.some(s => s.date === v.date && (s.entries || []).some(en => en.exId === exId && validSets(en.sets).length));
+  const oneRow = e => {
+    const i = list.findIndex(x => x.id === e.id);
+    const last = lastEntry(e.id, v.date + '~');
+    const done = doneIds.has(e.id);
+    const demo = resolveDemo(e.name, e.item && e.item.demo);
+    const ss = effectiveSuperset(e.item, e.id, tp);
+    return `<div class="row" role="button" data-id="${e.id}" style="--c:${g.color}">
+      <button type="button" class="demo-thumb" data-demo="${esc(e.id)}" aria-label="Form demo for ${esc(e.name)}">${demoVisualHtml(demo)}<span class="badge-num">${i + 1}</span></button>
+      <div class="main"><div class="name">${esc(e.name)}</div>
+        <div class="meta">${e.item.notes ? '🧠 ' : ''}${e.sets} × ${repsLabel(e)} · rest ${restLabel(e.rest)}${!done ? (() => { const t = setTarget(e, g.id, tp, v.date, (getSession(v.date, g.id, v.focus, phase) || {}).id); return t.src !== 'plan' && t.sets[0] ? ` · ${t.src === 'coach' ? '🧠' : '⚙️'} ${tsetStr(t.sets[0])}` : last ? ` · last ${fmtNum(Math.max(...last.sets.map(s => s.w)))} lb` : ''; })() : ''}${v.editing && ss ? ` · superset ${esc(ss)}` : ''}</div></div>
+      ${v.editing
+        ? `<button class="mini-btn" data-act="up" data-id="${e.id}" aria-label="Move up">↑</button><button class="mini-btn" data-act="edit" data-id="${e.id}">Edit</button>`
+        : done ? `<span class="pill done">✓ Done</span>` : `<svg class="chev" width="20" height="20" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`}
+    </div>`;
+  };
+  const superCard = b => {
+    const rest = roundRestSecs(b.members, tp);
+    const lines = b.members.map((m, n) => {
+      const inList = list.some(x => x.id === m.id);
+      const done = inList ? doneIds.has(m.id) : loggedToday(m.id);
+      const demo = resolveDemo(m.name, m.item && m.item.demo);
+      const tgt = setTarget(m, m.gid, tp, v.date, session ? session.id : null);
+      const hint = tgt.src !== 'plan' && tgt.sets[0] ? ` · ${tgt.src === 'coach' ? '🧠' : '⚙️'} ${tsetStr(tgt.sets[0])}` : '';
+      const where = m.gid !== v.g && groupOf(m.gid) ? groupOf(m.gid).name + ' · ' : '';
+      return `<div class="ss-line" data-id="${m.id}">
+        <button type="button" class="demo-thumb ss-mini" data-demo="${esc(m.id)}" aria-label="Form demo for ${esc(m.name)}">${demoVisualHtml(demo)}<span class="badge-num">${esc(b.key)}${n + 1}</span></button>
+        <div class="main"><div class="name"><span class="ss-tag">${esc(b.key)}${n + 1}</span> ${esc(m.name)}</div>
+          <div class="meta">${where}${m.sets} × ${repsLabel(m)}${hint}</div></div>
+        ${done ? '<span class="pill done">✓ Done</span>' : '<svg class="chev" width="20" height="20" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>'}
+      </div>`;
+    }).join('');
+    return `<div class="ss-card" role="button" data-ss="${esc(b.key)}" data-id="${b.members[0].id}" style="--c:${g.color}">
+      <div class="ss-k">Superset ${esc(b.key)}</div>
+      ${lines}
+      <div class="ss-rest">Rest ${esc(restLabel(rest) || 'off')} after each round</div>
+    </div>`;
+  };
   el.innerHTML = `
     ${coachHere ? coachStripHtml(sched) : ''}
     <div class="phase-tip" style="--c:${PHASES[tp].color}">${PHASES[tp].icon} <b>${PHASES[tp].name}:</b> ${PHASES[tp].points[1]}</div>
     <div class="list">
-      ${list.map((e, i) => {
-        const last = lastEntry(e.id, v.date + '~');
-        const done = doneIds.has(e.id);
-        const demo = resolveDemo(e.name, e.item && e.item.demo);
-        return `<div class="row" role="button" data-id="${e.id}" style="--c:${g.color}">
-          <button type="button" class="demo-thumb" data-demo="${esc(e.id)}" aria-label="Form demo for ${esc(e.name)}">${demoVisualHtml(demo)}<span class="badge-num">${i + 1}</span></button>
-          <div class="main"><div class="name">${esc(e.name)}</div>
-            <div class="meta">${e.item.notes ? '🧠 ' : ''}${e.sets} × ${repsLabel(e)} · rest ${restLabel(e.rest)}${!done ? (() => { const t = setTarget(e, g.id, tp, v.date, (getSession(v.date, g.id, v.focus, phase) || {}).id); return t.src !== 'plan' && t.sets[0] ? ` · ${t.src === 'coach' ? '🧠' : '⚙️'} ${tsetStr(t.sets[0])}` : last ? ` · last ${fmtNum(Math.max(...last.sets.map(s => s.w)))} lb` : ''; })() : ''}</div></div>
-          ${v.editing
-            ? `<button class="mini-btn" data-act="up" data-id="${e.id}" aria-label="Move up">↑</button><button class="mini-btn" data-act="edit" data-id="${e.id}">Edit</button>`
-            : done ? `<span class="pill done">✓ Done</span>` : `<svg class="chev" width="20" height="20" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`}
-        </div>`;}).join('')}
+      ${blocks.map(b => b.kind === 'one' ? oneRow(b.e) : superCard(b)).join('')}
     </div>
     <div class="btn-row"><button class="btn small" id="addEx">＋ Add exercise</button></div>
     ${!list.length ? `<div class="empty" style="padding:30px 10px"><p>No exercises in this focus yet. Add one above.</p></div>` : ''}
@@ -610,8 +729,14 @@ function renderGroup(el, v){
   if ($('#viewSession')) $('#viewSession').onclick = () => { switchTab('journal'); push({v:'session', id: session.id}); };
   el.querySelectorAll('.demo-thumb').forEach(b => b.addEventListener('click', ev => {
     ev.stopPropagation();
-    const ex = list.find(x => x.id === b.dataset.demo);
+    const ex = shown.get(b.dataset.demo) || list.find(x => x.id === b.dataset.demo);
     if (ex) openDemo(resolveDemo(ex.name, ex.item && ex.item.demo), ex.name);
+  }));
+  el.querySelectorAll('.ss-card').forEach(card => card.addEventListener('click', ev => {
+    if (ev.target.closest('.demo-thumb')) return;
+    const line = ev.target.closest('.ss-line');
+    const id = (line && line.dataset.id) || card.dataset.id;
+    push({v:'log', g: g.id, focus: v.focus, phase, exId: id, date: v.date});
   }));
   el.querySelectorAll('.row').forEach(r => r.addEventListener('click', ev => {
     if (ev.target.closest('.demo-thumb')) return;
@@ -686,6 +811,8 @@ function renderLog(el, v){
   const g = groupOf(v.g);
   const phase = v.phase === undefined ? curPhase() : v.phase; // session's phase (null = unlabeled old session)
   const tphase = phase || curPhase();                            // phase whose targets we show
+  const ss = supersetContext(v.exId, tphase, v.g, v.focus);
+  if (ss) { renderSupersetLog(el, v, ss.key, ss.members); return; }
   const found = findExercise(v.exId);
   const session = getSession(v.date, v.g, v.focus, phase);
   const existing = session && session.entries.find(e => e.exId === v.exId);
@@ -806,6 +933,216 @@ function renderLog(el, v){
   if ($('#delEntry')) $('#delEntry').onclick = () => {
     if (!confirm(`Delete ${e.name} from this session?`)) return;
     removeEntry(session, v.exId); draftCache.delete(dkey); v.draft = null; toast('Entry deleted'); pop();
+  };
+}
+/** Combined set-by-set logger for a superset. Each exercise still saves under its own id. */
+function renderSupersetLog(el, v, key, members){
+  const g = groupOf(v.g);
+  const phase = v.phase === undefined ? curPhase() : v.phase;
+  const tphase = phase || curPhase();
+  const session = getSession(v.date, v.g, v.focus, phase);
+  const entryOnDate = exId => {
+    const here = session && (session.entries || []).find(e => e.exId === exId);
+    if (here) return {entry: here, session};
+    for (const s of db.sessions) if (s.date === v.date && s !== session) {
+      const hit = (s.entries || []).find(e => e.exId === exId);
+      if (hit) return {entry: hit, session: s};
+    }
+    return {entry: null, session: null};
+  };
+  const info = members.map((m, n) => {
+    const found = entryOnDate(m.id);
+    const exclude = (found.session && found.session.id) || (session && session.id) || null;
+    const last = lastEntry(m.id, v.date, exclude);
+    const tgt = found.entry && found.entry.target
+      ? {src: found.entry.target.src, sets: (found.entry.target.sets || []).map(t => ({w: t.w, r: t.r})), note: '', saved: true}
+      : setTarget(m, m.gid, tphase, v.date, exclude);
+    return {m, n, label: key + (n + 1), existing: found.entry, last, tgt, demo: resolveDemo(m.name, m.item && m.item.demo)};
+  });
+  const dkey = ['ss', v.g, v.focus || '', key, v.date, phase, members.map(m => m.id).join(',')].join('|');
+  if (!v.drafts && draftCache.has(dkey)) v.drafts = draftCache.get(dkey);
+  if (!v.drafts) {
+    v.drafts = {};
+    for (const x of info) {
+      if (x.existing) v.drafts[x.m.id] = x.existing.sets.map(s => ({w: s.w || '', r: s.r || '', pre: false, done: true}));
+      else {
+        const tsets = x.tgt.sets || [];
+        const n = Math.max(1, tsets.length || x.m.sets || 1);
+        v.drafts[x.m.id] = Array.from({length: n}, (_, i) => {
+          const ts = tsets[i];
+          return ts ? {w: ts.w == null ? '' : ts.w, r: ts.r, pre: true, done: false} : {w: '', r: '', pre: false, done: false};
+        });
+      }
+    }
+  }
+  draftCache.set(dkey, v.drafts);
+  const fname = focusName(v.g, v.focus);
+  setHeader('Superset ' + key, `${phase ? PHASES[phase].short + ' · ' : ''}${g.name}${fname && fname !== 'All' ? ' · ' + fname : ''} · ${fmtDay(v.date)}`);
+  const nSets = Math.max(1, ...info.map(x => (v.drafts[x.m.id] || []).length));
+  const restSecs = roundRestSecs(members, tphase);
+  const anyPre = info.some(x => (v.drafts[x.m.id] || []).some(d => d.pre));
+  const anyLast = info.some(x => x.last);
+  const anyExisting = info.some(x => x.existing);
+  const rowVs = (x, i) => {
+    const d = v.drafts[x.m.id][i], t = (x.tgt.sets || [])[i];
+    if (!d || !t || d.w === '' || d.r === '') return null;
+    return vsTarget(parseFloat(d.w) || 0, parseInt(d.r) || 0, t);
+  };
+  const hintFor = (x, i) => {
+    const t = (x.tgt.sets || [])[i], bits = [];
+    if (t) bits.push(`${x.tgt.src === 'coach' ? 'Coach' : x.tgt.src === 'auto' ? 'Auto' : 'Plan'} ${tsetStr(t)}`);
+    if (x.last && x.last.sets[i]) bits.push(`last ${fmtNum(x.last.sets[i].w)}×${x.last.sets[i].r}`);
+    return bits.join(' · ');
+  };
+  const setHtml = i => {
+    const rows = info.filter(x => v.drafts[x.m.id][i]).map(x => {
+      const d = v.drafts[x.m.id][i];
+      const where = x.m.gid !== v.g && groupOf(x.m.gid) ? `<span class="ss-group-name">${esc(groupOf(x.m.gid).name)}</span>` : '';
+      const note = (x.m.item && x.m.item.notes) || '';
+      return `<div class="ss-ex ${d.done ? 'done' : ''} ${d.w !== '' ? 'filled' : ''}" data-ex="${esc(x.m.id)}" data-i="${i}">
+        <div class="ss-ex-h">
+          <button type="button" class="demo-thumb ss-mini" data-demo="${esc(x.m.id)}" aria-label="Form demo for ${esc(x.m.name)}">${demoVisualHtml(x.demo)}</button>
+          <div class="main"><div class="name"><span class="ss-tag">${esc(x.label)}</span> ${esc(x.m.name)}</div>${where}
+            ${hintFor(x, i) ? `<div class="ss-hint">${esc(hintFor(x, i))}</div>` : ''}</div>
+        </div>
+        ${note ? `<div class="ss-note">${esc(note)}</div>` : ''}
+        <div class="ss-inputs">
+          <div class="field"><input type="number" inputmode="decimal" step="any" min="0" data-ex="${esc(x.m.id)}" data-i="${i}" data-k="w" value="${d.w}" class="${d.pre ? 'prefilled' : ''}" placeholder="0" aria-label="${esc(x.m.name)} set ${i + 1} weight"><span class="unit">lb</span></div>
+          <div class="field"><input type="number" inputmode="numeric" min="0" step="1" data-ex="${esc(x.m.id)}" data-i="${i}" data-k="r" value="${d.r}" class="${d.pre ? 'prefilled' : ''}" placeholder="${(x.tgt.sets || [])[i] ? (x.tgt.sets || [])[i].r : x.m.max}" aria-label="${esc(x.m.name)} set ${i + 1} reps"><span class="unit">reps</span><span class="vs-slot">${d.pre ? '' : vsChip(rowVs(x, i))}</span></div>
+          <button type="button" class="sn" data-done-ex="${esc(x.m.id)}" data-done-i="${i}" aria-label="${esc(x.label)} set ${i + 1} done">${d.done ? '✓' : i + 1}</button>
+        </div>
+      </div>`;
+    }).join('');
+    return `<section class="ss-set" data-round="${i}">
+      <div class="ss-set-h"><span class="k">Set ${i + 1}</span><button type="button" class="del-set" data-del-round="${i}" aria-label="Remove set ${i + 1}"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
+      ${rows}
+    </section>`;
+  };
+  el.innerHTML = `
+    <div class="ss-banner" style="--c:${PHASES[tphase].color}"><div><b>${info.map(x => esc(x.label)).join(' + ')}</b><span>${info.map(x => esc(x.m.name)).join(' · ')}</span></div><div class="ss-rest-side"><span>Rest${db.settings.restOverride ? ' (yours)' : ''}</span><b>⏱ ${restLabel(restSecs) || 'none'}</b><span>after each round</span></div></div>
+    <div id="sets">${Array.from({length: nSets}, (_, i) => setHtml(i)).join('')}</div>
+    ${anyPre ? `<p class="note pre-note"><span class="pre-dot"></span>Dimmed values are the targets. Type what you actually did, or tap the set number if you hit it exactly.</p>` : ''}
+    <div class="btn-row"><button class="btn small" id="addSet">＋ Add round</button>${anyPre ? '<button class="btn small" id="clearPre">Clear prefill</button>' : anyLast ? '<button class="btn small" id="copyLast">Copy last</button>' : ''}</div>
+    <div class="date-chip"><span>Workout date</span><input type="date" id="dateIn" value="${v.date}" max="${todayStr()}"></div>
+    <div class="btn-row" style="margin-top:18px"><button class="btn primary" id="saveBtn">${anyExisting ? 'Update' : 'Save'} superset</button></div>
+    ${anyExisting ? '<div class="btn-row"><button class="btn small danger" id="delEntry">Delete these entries</button></div>' : ''}
+    <p class="note">Each exercise is saved under its own name, so history and PRs stay separate. Blank reps count as that exercise's target. ${db.settings.restTimer ? `Rest timer (${restLabel(restSecs) || 'off'}) starts after every exercise in the round has weight and reps, not after each one.` : ''}</p>`;
+  armDemoMotion(el);
+  el.querySelectorAll('.demo-thumb').forEach(b => b.addEventListener('click', ev => {
+    ev.stopPropagation();
+    const x = info.find(i => i.m.id === b.dataset.demo);
+    if (x) openDemo(x.demo, x.m.name);
+  }));
+  const paint = (exId, i) => {
+    const d = v.drafts[exId][i];
+    const row = [...el.querySelectorAll('.ss-ex')].find(r => r.dataset.ex === exId && r.dataset.i === String(i));
+    if (!row || !d) return;
+    row.classList.toggle('done', !!d.done);
+    row.classList.toggle('filled', d.w !== '');
+    const sn = row.querySelector('.sn'); if (sn) sn.textContent = d.done ? '✓' : String(i + 1);
+    row.querySelectorAll('input').forEach(inp => inp.classList.toggle('prefilled', !!d.pre));
+    const slot = row.querySelector('.vs-slot');
+    const x = info.find(it => it.m.id === exId);
+    if (slot && x) slot.innerHTML = d.pre ? '' : vsChip(rowVs(x, i));
+  };
+  const roundReady = i => info.every(x => !v.drafts[x.m.id][i] || v.drafts[x.m.id][i].done);
+  const allDone = () => info.every(x => v.drafts[x.m.id].every(d => d.done));
+  const commitOne = (exId, i) => {
+    const d = v.drafts[exId] && v.drafts[exId][i];
+    if (!d) return;
+    d.done = true; d.pre = false;
+    paint(exId, i);
+    if (!roundReady(i)) return;
+    const rkey = `ss|${key}|${v.date}|${i}`;
+    const st = Rest.st;
+    if (st && st.key === rkey && !st.ended) return;
+    if (i === nSets - 1 || allDone()) Rest.finish('Superset ' + key);
+    else Rest.start(restSecs, {name: 'Superset ' + key, set: i + 1, of: nSets}, rkey);
+  };
+  el.querySelectorAll('input[data-ex]').forEach(inp => {
+    inp.addEventListener('input', () => {
+      const d = v.drafts[inp.dataset.ex][+inp.dataset.i];
+      d[inp.dataset.k] = inp.value; d.pre = false;
+      paint(inp.dataset.ex, +inp.dataset.i);
+    });
+    inp.addEventListener('focus', () => { if (inp.classList.contains('prefilled')) inp.select(); });
+    inp.addEventListener('change', () => {
+      const d = v.drafts[inp.dataset.ex][+inp.dataset.i];
+      if (d && d.w !== '' && d.r !== '' && !d.pre) commitOne(inp.dataset.ex, +inp.dataset.i);
+    });
+  });
+  el.querySelectorAll('[data-done-ex]').forEach(b => b.onclick = () => {
+    const exId = b.dataset.doneEx, i = +b.dataset.doneI, d = v.drafts[exId][i];
+    const x = info.find(it => it.m.id === exId);
+    if (d.done) { d.done = false; paint(exId, i); return; }
+    if (d.w === '') { toast('Enter the weight first'); return; }
+    if (d.r === '') {
+      d.r = x.m.max;
+      const r = b.closest('.ss-ex').querySelector('input[data-k="r"]');
+      if (r) r.value = x.m.max;
+    }
+    commitOne(exId, i);
+  });
+  el.querySelectorAll('[data-del-round]').forEach(b => b.onclick = () => {
+    const i = +b.dataset.delRound;
+    for (const x of info) if (v.drafts[x.m.id].length > i) v.drafts[x.m.id].splice(i, 1);
+    render();
+  });
+  $('#addSet').onclick = () => {
+    for (const x of info) {
+      const p = v.drafts[x.m.id][v.drafts[x.m.id].length - 1];
+      v.drafts[x.m.id].push({w: p ? p.w : '', r: p ? p.r : '', pre: false, done: false});
+    }
+    render();
+  };
+  if ($('#copyLast')) $('#copyLast').onclick = () => {
+    for (const x of info) if (x.last) v.drafts[x.m.id] = x.last.sets.map(s => ({w: s.w, r: s.r, pre: true, done: false}));
+    render();
+  };
+  if ($('#clearPre')) $('#clearPre').onclick = () => {
+    for (const x of info) v.drafts[x.m.id] = v.drafts[x.m.id].map(d => d.pre ? {w: '', r: '', pre: false, done: false} : d);
+    render();
+  };
+  $('#dateIn').onchange = ev => { if (ev.target.value) { draftCache.delete(dkey); v.date = ev.target.value; v.drafts = null; render(); } };
+  $('#saveBtn').onclick = () => {
+    let any = false, pr = false, home = null;
+    for (const x of info) {
+      const sets = v.drafts[x.m.id].map(s => ({w: parseFloat(s.w) || 0, r: s.r === '' ? (s.w !== '' ? x.m.max : 0) : (parseInt(s.r) || 0)}))
+        .filter(s => s.w > 0 || s.r > 0);
+      if (!sets.length) continue;
+      any = true;
+      const entry = {exId: x.m.id, name: x.m.name, sets};
+      if ((x.tgt.sets || []).length && x.tgt.src !== 'plan') entry.target = {src: x.tgt.src, sets: x.tgt.sets.map(t => ({w: t.w || 0, r: t.r}))};
+      let dest = db.sessions.find(s => s.date === v.date && (s.entries || []).some(e => e.exId === x.m.id));
+      if (!dest) {
+        if (!home) {
+          home = getSession(v.date, v.g, v.focus, phase);
+          if (!home) {
+            home = {id: uid(), date: v.date, group: v.g, focus: v.focus || null, focusName: focusName(v.g, v.focus), phase: phase || null, entries: []};
+            db.sessions.push(home);
+          }
+        }
+        dest = home;
+      }
+      const idx = dest.entries.findIndex(e => e.exId === x.m.id);
+      if (idx >= 0) dest.entries[idx] = entry; else dest.entries.push(entry);
+      dest.updated = Date.now();
+      const best = Math.max(...sets.map(s => e1rm(s.w, s.r)));
+      const prev = exerciseHistory(x.m.id).filter(h => h.date !== v.date).flatMap(h => h.sets.map(s => e1rm(s.w, s.r)));
+      if (prev.length && best > Math.max(...prev)) pr = true;
+    }
+    if (!any) { toast('Enter a weight for at least one set'); return; }
+    save();
+    toast(pr ? '🏆 New PR! Saved' : '✓ Saved');
+    draftCache.delete(dkey); v.drafts = null; pop();
+  };
+  if ($('#delEntry')) $('#delEntry').onclick = () => {
+    if (!confirm('Delete this superset from today?')) return;
+    for (const x of info) {
+      const dest = db.sessions.find(s => s.date === v.date && (s.entries || []).some(e => e.exId === x.m.id));
+      if (dest) removeEntry(dest, x.m.id);
+    }
+    draftCache.delete(dkey); v.drafts = null; toast('Entries deleted'); pop();
   };
 }
 function removeEntry(session, exId){
@@ -2070,6 +2407,8 @@ const Coach = {
             const it = {exId: ex.id, sets, min, max, rest: num(p.rest, 0, 900, defaultRest(ph, ex.name))};
             if (p.notes) it.notes = String(p.notes).slice(0, 400);
             if (typeof p.demo === 'string' && p.demo.trim()) it.demo = String(p.demo).trim().slice(0, 300);
+            const ss = cleanSuperset(p.superset);
+            if (ss) it.superset = ss;
             items.push(it);
           }
           const old = db.plans[ph][gid][fid] || [];
@@ -2083,6 +2422,7 @@ const Coach = {
             if (!o) diffs.push(`+ ${nameOf(it.exId)} ${tgtStr(it)}`);
             else if (tgtStr(o) !== tgtStr(it)) diffs.push(`${nameOf(it.exId)} ${tgtStr(o)} → ${tgtStr(it)}`);
             else if ((o.notes || '') !== (it.notes || '') && it.notes) diffs.push(`${nameOf(it.exId)}: new note`);
+            else if ((o.superset || '') !== (it.superset || '')) diffs.push(`${nameOf(it.exId)}: superset ${it.superset || 'off'}`);
           }
           for (const o of old) if (!items.some(x => x.exId === o.exId)) diffs.push(`− ${nameOf(o.exId)}`);
           if (!diffs.length && old.map(x => x.exId).join() !== items.map(x => x.exId).join()) diffs.push('reordered');
@@ -2123,11 +2463,13 @@ const Coach = {
         if (p.note) rx.note = String(p.note).slice(0, 300);
         if (/^\d{4}-\d\d-\d\d$/.test(p.updated || '')) rx.updated = p.updated;
         if (PHASES[p.phase]) rx.phase = p.phase;
+        const ss = cleanSuperset(p.superset);
+        if (ss) rx.superset = ss;
         rxs[ex.id] = rx;
       }
       const old = db.coach.prescriptions || {};
       const changed = Object.keys(rxs).filter(id => JSON.stringify(old[id]) !== JSON.stringify(rxs[id]));
-      if (changed.length) changes.unshift({where: 'Set targets', diffs: changed.slice(0, 8).map(id => `${(all.find(x => x.id === id) || {}).name}: ${rxs[id].sets.map(x => x.weight ? `${x.weight}×${x.reps}` : x.weight === 0 ? `BW×${x.reps}` : `?×${x.reps}`).join(', ')}`).concat(changed.length > 8 ? [`+ ${changed.length - 8} more`] : [])});
+      if (changed.length) changes.unshift({where: 'Set targets', diffs: changed.slice(0, 8).map(id => `${(all.find(x => x.id === id) || {}).name}: ${rxs[id].sets.map(x => x.weight ? `${x.weight}×${x.reps}` : x.weight === 0 ? `BW×${x.reps}` : `?×${x.reps}`).join(', ')}${rxs[id].superset ? ' · superset ' + rxs[id].superset : ''}`).concat(changed.length > 8 ? [`+ ${changed.length - 8} more`] : [])});
       db.coach.prescriptions = rxs;
     }
     // v8: meal plan + daily checklist (each replaces the stored copy when present)
@@ -2155,6 +2497,9 @@ const Coach = {
       if (JSON.stringify(sch) !== JSON.stringify(db.coach.schedule || {})) changes.unshift({where: 'Schedule', diffs: [scheduleSummary(sch)]});
       db.coach.schedule = sch;
     }
+    // App 8.6: a re-apply skips phases (keeps his set/rep edits) but still copies superset
+    // onto the matching list items, so a key an older app dropped is picked up.
+    if (reapply) patchSupersets(plan);
     db.coach.appliedByAppVersion = APP_VERSION;
     if (reapply) {
       // only surface what this app newly picked up; never clear an existing banner
@@ -2170,6 +2515,30 @@ const Coach = {
     return {applied: true, changes, created};
   }
 };
+/** Copy list-item superset keys onto the stored plan without replacing sets, reps, or notes. */
+function patchSupersets(plan){
+  for (const ph of Object.keys(plan.phases || {})) {
+    if (!PHASES[ph] || !db.plans[ph]) continue;
+    for (const gid of Object.keys(plan.phases[ph] || {})) {
+      if (!groupOf(gid) || !db.plans[ph][gid]) continue;
+      const pool = db.exercises[gid] || [], wide = allowedPool(db, gid);
+      for (const fid of Object.keys(plan.phases[ph][gid] || {})) {
+        const stored = db.plans[ph][gid][fid], list = plan.phases[ph][gid][fid];
+        if (!Array.isArray(stored) || !Array.isArray(list)) continue;
+        for (const p of list) {
+          if (!p || typeof p !== 'object') continue;
+          let ex = p.id ? wide.find(x => x.id === p.id) : null;
+          if (!ex && p.name) ex = pool.find(x => lc(x.name) === lc(p.name)) || (db.exercises.arms || []).find(x => lc(x.name) === lc(p.name));
+          if (!ex) continue;
+          const it = stored.find(x => x.exId === ex.id);
+          if (!it) continue;
+          const ss = cleanSuperset(p.superset);
+          if (ss) it.superset = ss; else delete it.superset;
+        }
+      }
+    }
+  }
+}
 function coachBannerHtml(){
   const b = db.coach && db.coach.banner;
   if (!b) return '';

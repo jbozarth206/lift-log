@@ -62,6 +62,7 @@ It never deletes logged workouts or exercise IDs. If an exercise is dropped from
 | `rest` | int seconds 0–900 | optional (recommended) | Rest between sets. Shown next to the target **and drives the in-app rest timer** (app 7.1+), which starts when he commits a set and dings at 10 s left and at 0. `0` = no timer for that exercise (e.g. supersets). If omitted, the app uses its default: Bulk 165 s compound / 90 s isolation, Body Recomp 120 s compound / 75 s isolation, Cut 75 s compound / 60 s isolation (compound = name matches squat, deadlift, bench, press, row, pull-up, chin-up, dip, thrust, lunge, rack pull, good morning, clean, snatch). His own Settings › Rest length override, if set, beats the plan. |
 | `notes` | string ≤400 | no | Coach cue shown on the logging screen for that exercise in that phase and focus. |
 | `demo` | string ≤300 | no | Optional form demo (app 8.3+). A catalog slug such as `incline-db-press`, a relative image path (`assets/demos/foo.webp` or a `.gif`), or an `https://` image/GIF URL. When omitted, the app matches the exercise `name` (and common aliases like "Incline Dumbbell Press") to the built-in demo catalog. Unknown names get a neutral placeholder, never a broken image. |
+| `superset` | string | no | Shared group key (app 8.6+). See "Additions in app 8.6". Omit it and the exercise logs alone, exactly as before. |
 
 When the app applies a plan, its targets **replace** any manual edits the user made to that phase · group · focus. Leave a combo out of the file to keep his version.
 Invalid entries are skipped, and an invalid file (wrong `schema`, or a missing or non-integer `version`) is ignored. Still, always run `python3 tools/validate_plan.py` before pushing.
@@ -133,6 +134,7 @@ Optional top-level object with Coach's exact weight × reps for each set. The lo
 | `note` | string ≤300 | no | Shown under the targets (the why / cue). |
 | `updated` | `"YYYY-MM-DD"` | strongly recommended | The day you published it. Once he has logged that exercise **on or after** this date, the target counts as done and the app falls back to Auto until you publish a new one. Without it, the target keeps showing until replaced. |
 | `phase` | `"bulk"` / `"cut"` / `"recomp"` | no | Only show this target in that phase. Omit it to show in every phase. |
+| `superset` | string | no | Same group key as on list items (app 8.6+). Used only when the list item for that exercise omits `superset`. See "Additions in app 8.6". |
 
 Rules:
 - When a plan with `prescriptions` is applied, it **replaces** the whole stored set. An exercise left out has no Coach target any more. Leave the key out entirely to keep the previous set.
@@ -299,6 +301,31 @@ Top-level shorthand (every phase, no per-phase blocks):
 - A finished workout or a rest day leaves him on Workout home so logging food or habits does not pull him back into the workout.
 
 `tools/validate_plan.py` checks phase names, weekday and date keys, group/focus pairs, `rest: true`, label/notes length, and the same `PRIVACY` rules as the rest of the file.
+
+## Additions in app 8.6: `superset` (optional)
+
+Plans that omit `superset` render exactly as they do today. Logged sets are unchanged. The phone's data schema stays **13**. The field is a shared group key, not a link to another exercise.
+
+```json
+{"name": "Lat Pulldown", "sets": 3, "reps": [8, 12], "rest": 0, "superset": "A"}
+```
+
+Put the same key on every exercise in the pair or tri-set. The logging screen shows one combined block: Set 1 has a weight and reps row for each member, then Set 2, and so on. Rest runs once after the whole round. Each exercise's sets are saved under that exercise's own id, so history, PRs, targets, progression, and Coach Sync keep working.
+
+| Rule | Detail |
+|---|---|
+| Where | Optional on a phase list item and on a prescription. Same key string, same group. |
+| Key | A letter, then up to 7 letters or digits (`A`, `B`, `C`). Trimmed. Case-sensitive: `A` and `a` are different groups. Prefer one capital letter. The screen labels members `A1`, `A2`, `A3`. |
+| Scope | One phase. `recomp` `"A"` does not see `bulk` `"A"`. Inside a phase the key is global, so it can span blocks (Back Upper and Chest Upper are one group when both say `"A"`). Reusing `"A"` for a different pair in that phase merges them. |
+| Size | 2 members (a pair) or 3 (a tri-set). One member is an error. Four or more is an error. |
+| Same exercise | An exercise may belong to only one key per phase. The same id listed in two focuses with two keys is an error. Listed twice with the same key, it counts once. |
+| Prescription | `superset` on a prescription joins that exercise in `phase` if set, otherwise the validator checks every phase in the file. Set `phase` when the pair exists in only one phase. The key must match a list item id or name in that phase (an unknown id is an error). If the list item also has `superset`, the two keys must match. When any list item for that exercise sets a key, only those copies are in the group. A copy that omits the key stays a normal exercise (so Back Mid does not pick up a pair you set on Back Upper). When no list item sets a key, the prescription key is used and the group is shown on the first list that contains the exercise. |
+| Order | Labels follow plan order: body group back, chest, legs, shoulders, arms; then that group's focuses (upper before mid before lower, and the same for the other groups); then the list order. The first is `A1`. A back exercise is `A1` and a chest exercise with the same key is `A2`. There is no separate order field. |
+| Rest | One timer per round, after every exercise in that set has weight and reps. The length is the **longest** `rest` among the members (`0` adds nothing). His Settings rest override still wins and applies once per round. Put `0` on the earlier members and the round length on the last one, or put the same `rest` on each. |
+| Sets | Members may have different set counts (a warning). Later rounds only include the exercises that have that many sets. |
+| Apply | Publishing a higher `version` stores the key with the list. Upgrading the app to 8.6 also copies `superset` onto list items the previous app had already stored, without replacing his sets or reps. After 8.6 has applied the current version, a new key still needs a version bump. |
+
+Sample (not a real plan): `tools/fixtures/superset-plan.json`. `A` is split across back and chest. `B` is two exercises in one list. `C` is a tri-set.
 
 ### Privacy rule (enforced by `tools/validate_plan.py`)
 `plan.json` is served publicly. The validator fails (`PRIVACY` errors) if:
